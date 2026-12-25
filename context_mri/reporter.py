@@ -1,0 +1,1571 @@
+"""Rich terminal report, JSON export, and slim zero-CDN interactive HTML MRI simulator (v2.0)."""
+
+from __future__ import annotations
+
+import html
+import json
+from pathlib import Path
+from typing import Any, Optional
+
+from rich.console import Console
+from rich.panel import Panel
+from rich.table import Table
+from rich.text import Text
+
+from .models import CacheModeLiteral, MRIScanReport, SurgeryResult
+from .surgeon import ALL_SURGERY_ACTIONS, apply_surgery, build_surgery_matrix
+from .tokenizer import MODEL_SPECS
+
+
+def _grade_style(grade: str) -> str:
+    if grade == "healthy":
+        return "bold green"
+    if grade == "degraded":
+        return "bold yellow"
+    return "bold red"
+
+
+def _severity_style(severity: str) -> str:
+    return {
+        "critical": "bold red",
+        "high": "red",
+        "medium": "yellow",
+        "low": "cyan",
+    }.get(severity, "white")
+
+
+def render_terminal_report(
+    report: MRIScanReport,
+    surgery: Optional[SurgeryResult] = None,
+    *,
+    console: Optional[Console] = None,
+) -> None:
+    """Render a crisp, high-SNR ContextMRI v2.0 diagnostic report to the terminal via Rich."""
+    con = console or Console()
+
+    header = Text()
+    header.append("ContextMRI Scan Report", style="bold white")
+    header.append(f"  |  session={report.session_id}  format={report.source_format}  model={report.model_name}", style="dim")
+
+    summary_lines = [
+        f"Health Score: [{_grade_style(report.health_grade)}]{report.health_score}/100 ({report.health_grade.upper()})[/]   "
+        f"Context Tokens: [bold]{report.total_tokens:,}[/] / {report.context_limit:,} ({report.utilization_pct:.2f}%)   "
+        f"Turns: [bold]{report.total_turns}[/]   Blocks: [bold]{report.total_blocks}[/]",
+        f"Effective Signal Density: [bold]{report.effective_signal_density * 100:.1f}%[/]   "
+        f"Dead/Wasted Tokens: [bold red]{report.wasted_tokens:,}[/] ({report.wasted_ratio_pct:.1f}%)   "
+        f"Constraint Attention Avg: [bold]{report.constraint_attention_avg:.2f}[/] (len_factor={report.context_length_risk_factor:.2f})",
+        f"Single-Turn Input Cost: [bold]${report.single_turn_input_cost_usd:.5f}[/]   "
+        f"Compounded Tokens: [bold]{report.compounded_session_tokens:,}[/]   "
+        f"KV Cache Hit: [bold]{report.cache_hit_rate_effective * 100:.1f}%[/] ({'telemetry' if report.telemetry.has_ground_truth else 'assumed'})   "
+        f"Tokenizer: {report.tokenizer_backend}",
+    ]
+    if report.telemetry.has_ground_truth:
+        tel = report.telemetry
+        summary_lines.append(
+            f"Ground-Truth Telemetry: calls={tel.api_calls}  input={tel.input_tokens:,}  "
+            f"cached={tel.cached_input_tokens:,} ({(tel.observed_cache_hit_rate or 0) * 100:.1f}%)  "
+            f"actual_input_cost=${tel.actual_input_cost_usd or 0:.4f}  "
+            f"embedded_tools={tel.embedded_tool_count} ({tel.embedded_tool_schema_tokens:,} tok)"
+        )
+    if report.dangling_tool_call_ids:
+        summary_lines.append(
+            f"[bold red]Dangling Tool Calls:[/] {len(report.dangling_tool_call_ids)} unclosed call(s) "
+            f"({', '.join(report.dangling_tool_call_ids[:3])}) - will auto-repair on surgery export."
+        )
+    con.print(Panel("\n".join(summary_lines), title=header, border_style="cyan", expand=True))
+
+    anat_table = Table(title="Token Anatomy by Block Type", show_header=True, header_style="bold cyan", expand=True)
+    anat_table.add_column("Block Type", style="bold")
+    anat_table.add_column("Blocks", justify="right")
+    anat_table.add_column("Tokens", justify="right")
+    anat_table.add_column("Share", justify="right")
+    anat_table.add_column("Visual Bar", ratio=2)
+
+    for row in report.block_type_breakdown:
+        filled = max(1, int(round(row.pct / 3.0))) if row.tokens > 0 else 0
+        bar = "#" * min(34, filled)
+        anat_table.add_row(
+            row.category,
+            str(row.block_count),
+            f"{row.tokens:,}",
+            f"{row.pct:.1f}%",
+            f"[cyan]{bar}[/]",
+        )
+    con.print(anat_table)
+
+    if report.findings:
+        find_table = Table(title=f"Pathology Findings ({len(report.findings)})", show_header=True, header_style="bold magenta", expand=True)
+        find_table.add_column("Sev", no_wrap=True)
+        find_table.add_column("Type", no_wrap=True)
+        find_table.add_column("Lesion & Diagnosis", ratio=4)
+        find_table.add_column("Blocks", no_wrap=True)
+        find_table.add_column("Waste", justify="right", no_wrap=True)
+
+        for f in report.findings[:25]:
+            if not f.block_indices:
+                blk_span = "-"
+            elif len(f.block_indices) == 1:
+                blk_span = f"#{f.block_indices[0]}"
+            else:
+                blk_span = f"#{f.block_indices[0]}-#{f.block_indices[-1]}({len(f.block_indices)})"
+            find_table.add_row(
+                f"[{_severity_style(f.severity)}]{f.severity.upper()}[/]",
+                f.pathology_type,
+                f"[bold]{f.title}[/]\n[dim]{f.diagnosis}[/]",
+                blk_span,
+                f"{f.wasted_tokens:,}" if f.wasted_tokens else "-",
+            )
+        con.print(find_table)
+    else:
+        con.print("[green]No significant context pathologies detected.[/]")
+
+    if surgery is not None:
+        surg_table = Table(
+            title=f"Context Surgery Simulation Outcome (mode={surgery.cache_mode})",
+            show_header=True,
+            header_style="bold green",
+            expand=True,
+        )
+        surg_table.add_column("Metric", style="bold")
+        surg_table.add_column("Before", justify="right")
+        surg_table.add_column("After Surgery", justify="right")
+        surg_table.add_column("Delta", justify="right", style="bold green")
+
+        surg_table.add_row(
+            "Context Tokens",
+            f"{surgery.original_tokens:,}",
+            f"{surgery.cleaned_tokens:,}",
+            f"-{surgery.tokens_saved:,} (-{surgery.reduction_pct:.1f}%)",
+        )
+        surg_table.add_row(
+            "Single-Turn Uncached Input Cost",
+            f"${surgery.single_turn_cost_before_usd:.5f}",
+            f"${surgery.single_turn_cost_after_usd:.5f}",
+            f"-${surgery.single_turn_savings_usd:.5f}",
+        )
+        surg_table.add_row(
+            f"Projected {surgery.projected_turns}-Turn Uncached Savings",
+            "-",
+            "-",
+            f"-${surgery.projected_session_savings_usd:.4f}",
+        )
+        if surgery.cache_economics is not None:
+            ce = surgery.cache_economics
+            be_str = f"{ce.break_even_turns} turns" if ce.break_even_turns is not None else "Never"
+            surg_table.add_row(
+                f"KV Cache Prefix Preserved ({ce.assumed_cache_hit_rate * 100:.0f}% hit)",
+                "100.0%",
+                f"{ce.prefix_preserved_pct:.1f}%",
+                f"bust={ce.busted_prefix_tokens:,} tok (penalty ${ce.cache_rebuild_penalty_usd:.4f})",
+            )
+            surg_table.add_row(
+                f"KV Cache Net Savings ({ce.projected_turns}t) / Break-Even",
+                "-",
+                f"${ce.projected_net_cached_savings_usd:+.4f}",
+                f"{ce.verdict} ({be_str})",
+            )
+        surg_table.add_row(
+            "Effective Signal Density",
+            f"{surgery.signal_density_before * 100:.1f}%",
+            f"{surgery.signal_density_after * 100:.1f}%",
+            f"+{surgery.signal_density_gain_pp:.1f} pp",
+        )
+        surg_table.add_row(
+            "Constraint Attention Avg",
+            f"{surgery.constraint_attention_before:.2f}",
+            f"{surgery.constraint_attention_after:.2f}",
+            f"+{surgery.constraint_attention_after - surgery.constraint_attention_before:.2f}",
+        )
+        surg_table.add_row(
+            "Context Health Score",
+            f"{surgery.health_score_before}/100",
+            f"{surgery.health_score_after}/100",
+            f"+{surgery.health_score_after - surgery.health_score_before}",
+        )
+        con.print(surg_table)
+        if surgery.action_notes:
+            for note in surgery.action_notes:
+                con.print(f"  [green]>[/] {note}")
+        if surgery.cache_economics and surgery.cache_economics.explanation:
+            style = "bold yellow" if surgery.cache_economics.verdict == "CACHE_TRAP" else "cyan"
+            con.print(f"  [{style}]KV Cache:[/] {surgery.cache_economics.explanation}")
+
+
+def export_report_json(
+    report: MRIScanReport,
+    output_path: str | Path,
+    *,
+    surgery: Optional[SurgeryResult] = None,
+) -> Path:
+    """Write machine-readable JSON scan report (+ optional surgery result)."""
+    out = Path(output_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    payload: dict[str, Any] = {"scan_report": report.model_dump(mode="json")}
+    if surgery is not None:
+        payload["surgery_result"] = surgery.model_dump(mode="json")
+    out.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    return out
+
+
+def _serialize_matrix_entry(
+    res: SurgeryResult,
+    *,
+    include_msg_refs: bool,
+    intern_fn: Any,
+) -> dict[str, Any]:
+    post_slot_by_idx = {s.block_index: s for s in res.cleaned_attention_slots}
+    cleaned_band = []
+    cleaned_constraint_pts = []
+    for cb in res.cleaned_blocks:
+        cs = post_slot_by_idx.get(cb.index)
+        origin = cb.metadata.get("surgery_origin", "")
+        cleaned_band.append(
+            {
+                "type": cb.block_type,
+                "tokens": cb.tokens,
+                "origin": origin,
+            }
+        )
+        if cb.has_constraint and cs:
+            cleaned_constraint_pts.append(
+                {
+                    "x": cs.midpoint_ratio,
+                    "y": cs.attention_weight,
+                    "zone": cs.zone,
+                    "pinned": origin == "pin_constraints_to_edges",
+                    "label": (cb.constraint_snippets[0][:42] if cb.constraint_snippets else cb.block_id),
+                }
+            )
+
+    msg_refs = None
+    if include_msg_refs:
+        compact: list[dict[str, Any]] = []
+        for m in res.cleaned_messages:
+            entry: dict[str, Any] = {"role": m["role"], "c": intern_fn(m.get("content"))}
+            if "tool_calls" in m:
+                entry["tool_calls"] = m["tool_calls"]
+            if "tool_call_id" in m:
+                entry["tool_call_id"] = m["tool_call_id"]
+            if "name" in m:
+                entry["name"] = m["name"]
+            compact.append(entry)
+        msg_refs = compact
+
+    ce = res.cache_economics
+    return {
+        "applied_actions": res.applied_actions,
+        "cache_mode": res.cache_mode,
+        "original_tokens": res.original_tokens,
+        "cleaned_tokens": res.cleaned_tokens,
+        "tokens_saved": res.tokens_saved,
+        "reduction_pct": res.reduction_pct,
+        "projected_turns": res.projected_turns,
+        "signal_density_before": res.signal_density_before,
+        "signal_density_after": res.signal_density_after,
+        "signal_density_gain_pp": res.signal_density_gain_pp,
+        "constraint_attention_before": res.constraint_attention_before,
+        "constraint_attention_after": res.constraint_attention_after,
+        "health_score_before": res.health_score_before,
+        "health_score_after": res.health_score_after,
+        "dangling_calls_repaired": res.dangling_calls_repaired,
+        "cache": {
+            "first_mutated": ce.first_mutated_block_index if ce else None,
+            "preserved_prefix_tokens": ce.preserved_prefix_tokens if ce else res.original_tokens,
+            "busted_prefix_tokens": ce.busted_prefix_tokens if ce else 0,
+            "prefix_preserved_pct": ce.prefix_preserved_pct if ce else 100.0,
+            "hit_rate": ce.assumed_cache_hit_rate if ce else 0.85,
+            "telemetry_grounded": ce.telemetry_grounded if ce else False,
+            "verdict": ce.verdict if ce else "NO_OP",
+            "break_even_turns": ce.break_even_turns if ce else 0,
+            "explanation": ce.explanation if ce else "",
+        },
+        "dispositions": {str(k): v for k, v in res.block_dispositions.items()},
+        "notes": res.action_notes,
+        "cleaned_band": cleaned_band,
+        "constraint_points": cleaned_constraint_pts,
+        "msg_refs": msg_refs,
+    }
+
+
+def _build_html_payload(
+    report: MRIScanReport,
+    *,
+    default_actions: Optional[list[str]] = None,
+    default_cache_mode: CacheModeLiteral = "standard",
+) -> dict[str, Any]:
+    """Build slim embedded JSON payload with standard + cache_safe 16-state surgery matrices."""
+    std_matrix = build_surgery_matrix(report, cache_mode="standard")
+    # Reuse the 8 masks where pin_constraints_to_edges (bit 2) is OFF to halve compute time
+    safe_matrix: dict[str, SurgeryResult] = {}
+    for bits, std_res in std_matrix.items():
+        if bits[2] == "1":
+            chosen = [ALL_SURGERY_ACTIONS[i] for i in range(4) if bits[i] == "1"]
+            safe_matrix[bits] = apply_surgery(report, chosen, cache_mode="cache_safe")
+        else:
+            safe_matrix[bits] = std_res
+
+    slot_by_idx = {s.block_index: s for s in report.attention_slots}
+    finding_by_block: dict[int, list[str]] = {}
+    for f in report.findings:
+        for idx in f.block_indices:
+            finding_by_block.setdefault(idx, []).append(f.pathology_type)
+
+    # Collect trimmed preview text per block from mask 0001
+    trim_only = std_matrix["0001"]
+    trimmed_text_by_orig: dict[int, str] = {}
+    if trim_only.cleaned_blocks:
+        trimmed_indices = [idx for idx, disp in trim_only.block_dispositions.items() if disp == "trimmed"]
+        for orig_idx in trimmed_indices:
+            if 0 <= orig_idx < len(trim_only.cleaned_blocks):
+                trimmed_text_by_orig[orig_idx] = trim_only.cleaned_blocks[orig_idx].content
+
+    is_mega_trace = report.total_tokens > 35_000 or len(report.blocks) > 160
+    preview_cap = 1200 if is_mega_trace else 3000
+
+    text_pool: list[str] = []
+    text_pool_idx: dict[str, int] = {}
+
+    def _intern(val: Optional[str]) -> Optional[int]:
+        if val is None:
+            return None
+        existing = text_pool_idx.get(val)
+        if existing is not None:
+            return existing
+        new_id = len(text_pool)
+        text_pool.append(val)
+        text_pool_idx[val] = new_id
+        return new_id
+
+    blocks_data = []
+    for b in report.blocks:
+        slot = slot_by_idx.get(b.index)
+        preview = b.content[:220].replace("\n", " ")
+        clipped = b.content[:preview_cap] + ("\n... [truncated in UI preview]" if len(b.content) > preview_cap else "")
+        t_raw = trimmed_text_by_orig.get(b.index)
+        t_clip = (
+            t_raw[:preview_cap] + ("\n... [truncated in UI preview]" if len(t_raw) > preview_cap else "")
+            if t_raw is not None
+            else None
+        )
+        blocks_data.append(
+            {
+                "index": b.index,
+                "block_id": b.block_id,
+                "turn": b.turn_index,
+                "role": b.role,
+                "type": b.block_type,
+                "tokens": b.tokens,
+                "tool_name": b.tool_name,
+                "tool_call_id": b.tool_call_id,
+                "tool_target": b.tool_target,
+                "tool_input": b.metadata.get("tool_input") if b.block_type == "tool_call" else None,
+                "is_error": b.is_error,
+                "has_constraint": b.has_constraint,
+                "constraints": b.constraint_snippets,
+                "signal_score": b.signal_score,
+                "start_ratio": slot.start_ratio if slot else 0.0,
+                "end_ratio": slot.end_ratio if slot else 0.0,
+                "mid_ratio": slot.midpoint_ratio if slot else 0.0,
+                "attention": slot.attention_weight if slot else 0.5,
+                "zone": slot.zone if slot else "middle_trough",
+                "risk": slot.risk_level if slot else "safe",
+                "pathologies": finding_by_block.get(b.index, []),
+                "preview": preview,
+                "c_ref": _intern(clipped),
+                "tc_ref": _intern(t_clip) if t_clip is not None else None,
+            }
+        )
+
+    init_set = set(default_actions) if default_actions is not None else set(ALL_SURGERY_ACTIONS)
+    default_bits = "".join("1" if a in init_set else "0" for a in ALL_SURGERY_ACTIONS)
+
+    # For mega traces (>35k tok), skip embedding 32 copies of full msg_refs to keep HTML < 1MB
+    embed_all_refs = not is_mega_trace
+    std_compact: dict[str, Any] = {}
+    safe_compact: dict[str, Any] = {}
+    for bits, res in std_matrix.items():
+        std_compact[bits] = _serialize_matrix_entry(res, include_msg_refs=embed_all_refs, intern_fn=_intern)
+    for bits, res in safe_matrix.items():
+        if bits[2] == "0":
+            safe_compact[bits] = std_compact[bits]
+        else:
+            safe_compact[bits] = _serialize_matrix_entry(res, include_msg_refs=embed_all_refs, intern_fn=_intern)
+
+    models_pricing = {
+        name: {
+            "input_per_m": spec.input_per_m,
+            "cache_read_per_m": spec.cache_read_per_m,
+            "cache_write_per_m": spec.effective_cache_write_per_m(),
+            "output_per_m": spec.output_per_m,
+            "context_limit": spec.context_limit,
+        }
+        for name, spec in MODEL_SPECS.items()
+    }
+
+    return {
+        "meta": {
+            "session_id": report.session_id,
+            "source_format": report.source_format,
+            "model_name": report.model_name,
+            "tokenizer_backend": report.tokenizer_backend,
+            "total_blocks": report.total_blocks,
+            "total_turns": report.total_turns,
+            "total_tokens": report.total_tokens,
+            "context_limit": report.context_limit,
+            "wasted_tokens": report.wasted_tokens,
+            "compounded_session_tokens": report.compounded_session_tokens,
+            "compounded_waste_tokens": report.compounded_waste_tokens,
+            "health_score": report.health_score,
+            "health_grade": report.health_grade,
+            "length_risk_factor": report.context_length_risk_factor,
+            "cache_hit_rate": report.cache_hit_rate_effective,
+            "telemetry_ground_truth": report.telemetry.has_ground_truth,
+            "telemetry_api_calls": report.telemetry.api_calls,
+            "telemetry_actual_cost_usd": report.telemetry.actual_input_cost_usd,
+            "dangling_count": len(report.dangling_tool_call_ids),
+            "is_mega_trace": is_mega_trace,
+        },
+        "default_bits": default_bits,
+        "default_cache_mode": default_cache_mode,
+        "action_order": list(ALL_SURGERY_ACTIONS),
+        "actions": [a.model_dump(mode="json") for a in report.recommended_actions],
+        "breakdown": [r.model_dump(mode="json") for r in report.block_type_breakdown],
+        "findings": [f.model_dump(mode="json") for f in report.findings],
+        "blocks": blocks_data,
+        "text_pool": text_pool,
+        "matrix": std_compact,
+        "matrix_cache_safe": safe_compact,
+        "models": models_pricing,
+    }
+
+
+def render_html_report(
+    report: MRIScanReport,
+    *,
+    default_actions: Optional[list[str]] = None,
+    default_cache_mode: CacheModeLiteral = "standard",
+) -> str:
+    """Render a self-contained, zero-CDN interactive HTML MRI heatmap, KV cache analyzer, and surgery simulator."""
+    payload = _build_html_payload(
+        report,
+        default_actions=default_actions,
+        default_cache_mode=default_cache_mode,
+    )
+    json_blob = json.dumps(payload, ensure_ascii=False).replace("</", "<\\/")
+    safe_title = html.escape(f"ContextMRI v2.0 | {report.session_id}")
+
+    return f"""<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>{safe_title}</title>
+<style>
+  :root {{
+    --bg: oklch(0.985 0.004 240);
+    --surface: oklch(1 0 0);
+    --surface-subtle: oklch(0.968 0.006 240);
+    --border: oklch(0.885 0.01 240);
+    --border-strong: oklch(0.79 0.015 240);
+    --ink: oklch(0.20 0.018 245);
+    --ink-muted: oklch(0.47 0.016 245);
+    --healthy: oklch(0.54 0.13 168);
+    --healthy-bg: oklch(0.94 0.04 168);
+    --warn: oklch(0.60 0.15 72);
+    --warn-bg: oklch(0.95 0.045 80);
+    --critical: oklch(0.55 0.19 25);
+    --critical-bg: oklch(0.95 0.04 25);
+    --accent: oklch(0.49 0.14 255);
+    --accent-bg: oklch(0.94 0.035 255);
+    --excised: oklch(0.76 0.01 240);
+    --radius: 8px;
+    --mono: "JetBrains Mono", "Cascadia Mono", Consolas, ui-monospace, monospace;
+    --sans: "Segoe UI", "PingFang SC", "Microsoft YaHei UI", system-ui, -apple-system, sans-serif;
+  }}
+
+  * {{ box-sizing: border-box; }}
+
+  html, body {{
+    margin: 0;
+    padding: 0;
+    background: var(--bg);
+    color: var(--ink);
+    font-family: var(--sans);
+    font-size: 15px;
+    line-height: 1.65;
+    -webkit-font-smoothing: antialiased;
+  }}
+
+  .num {{
+    font-variant-numeric: tabular-nums;
+    font-family: var(--mono);
+  }}
+
+  .shell {{
+    max-width: 1280px;
+    margin: 0 auto;
+    padding: 24px 28px 56px;
+  }}
+
+  .topbar {{
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    padding-bottom: 18px;
+    border-bottom: 1px solid var(--border);
+  }}
+
+  .brand {{ display: flex; flex-direction: column; gap: 4px; }}
+  .brand h1 {{ margin: 0; font-size: 22px; line-height: 1.2; font-weight: 700; letter-spacing: -0.02em; }}
+
+  .meta-strip {{
+    display: flex;
+    flex-wrap: wrap;
+    gap: 12px;
+    font-size: 12.5px;
+    color: var(--ink-muted);
+    font-family: var(--mono);
+  }}
+
+  .controls-right {{
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }}
+
+  select, button {{
+    font-family: inherit;
+    font-size: 13.5px;
+    line-height: 1.2;
+    border-radius: var(--radius);
+    white-space: nowrap;
+  }}
+
+  .model-select {{
+    height: 36px;
+    padding: 0 10px;
+    border: 1px solid var(--border-strong);
+    background: var(--surface);
+    color: var(--ink);
+    font-family: var(--mono);
+    font-size: 12.5px;
+  }}
+
+  .btn {{
+    height: 36px;
+    padding: 0 13px;
+    border: 1px solid var(--border-strong);
+    background: var(--surface);
+    color: var(--ink);
+    font-weight: 500;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }}
+  .btn:hover {{ background: var(--surface-subtle); }}
+  .btn:active {{ transform: scale(0.97); }}
+  .btn-active {{ background: var(--accent-bg); border-color: var(--accent); color: var(--accent); font-weight: 600; }}
+  .btn-primary {{ background: var(--ink); border-color: var(--ink); color: var(--surface); }}
+  .btn-primary:hover {{ background: oklch(0.28 0.02 245); }}
+
+  .kpi-grid {{
+    display: grid;
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+    background: var(--surface);
+    margin-top: 18px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    overflow: hidden;
+  }}
+
+  .kpi {{ padding: 15px 17px; border-right: 1px solid var(--border); }}
+  .kpi:last-child {{ border-right: none; }}
+  .kpi-label {{ font-size: 12.5px; color: var(--ink-muted); margin-bottom: 5px; }}
+  .kpi-value {{ font-size: 23px; line-height: 1.2; font-weight: 700; font-family: var(--mono); font-variant-numeric: tabular-nums; }}
+  .kpi-delta {{ margin-top: 5px; font-size: 12.5px; font-family: var(--mono); font-variant-numeric: tabular-nums; color: var(--ink-muted); }}
+
+  .delta-good {{ color: var(--healthy); font-weight: 600; }}
+  .delta-warn {{ color: var(--warn); font-weight: 600; }}
+  .delta-bad {{ color: var(--critical); font-weight: 600; }}
+
+  /* KV Prompt Cache Economics Strip */
+  .cache-bar {{
+    margin-top: 14px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 13px 18px;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+  }}
+  .cache-bar.trap {{ background: var(--warn-bg); border-color: var(--warn); }}
+  .cache-bar.safe {{ background: var(--healthy-bg); border-color: var(--healthy); }}
+  .cache-metrics {{
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 16px;
+    font-family: var(--mono);
+    font-size: 12.5px;
+    font-variant-numeric: tabular-nums;
+  }}
+  .cache-explain {{ font-size: 13px; color: var(--ink); }}
+
+  .section {{
+    margin-top: 18px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 20px 22px;
+  }}
+
+  .section-head {{
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    margin-bottom: 14px;
+  }}
+  .section-title {{ margin: 0; font-size: 16px; line-height: 1.25; font-weight: 650; }}
+  .legend {{ display: flex; flex-wrap: wrap; gap: 14px; font-size: 13px; color: var(--ink-muted); }}
+  .legend-item {{ display: inline-flex; align-items: center; gap: 6px; }}
+  .swatch {{ width: 10px; height: 10px; border-radius: 2px; display: inline-block; }}
+
+  .mri-stage {{ width: 100%; }}
+  .curve-svg {{ width: 100%; height: 196px; display: block; }}
+  .band-row {{ margin-top: 12px; }}
+  .band-meta {{ display: flex; justify-content: space-between; font-size: 13px; color: var(--ink-muted); margin-bottom: 6px; }}
+
+  .band-track {{
+    display: flex;
+    width: 100%;
+    height: 34px;
+    border-radius: 5px;
+    overflow: hidden;
+    background: var(--surface-subtle);
+    border: 1px solid var(--border);
+  }}
+  .band-track-after {{ height: 28px; }}
+
+  .slice {{
+    height: 100%;
+    border-right: 1px solid oklch(1 0 0 / 0.55);
+    cursor: pointer;
+    position: relative;
+    min-width: 2px;
+  }}
+  .slice:last-child {{ border-right: none; }}
+  .slice:hover {{ filter: brightness(0.92); }}
+  .slice.selected {{ outline: 2px solid var(--ink); outline-offset: -2px; z-index: 2; }}
+
+  .slice-excised {{
+    background: repeating-linear-gradient(
+      -45deg,
+      oklch(0.90 0.008 240),
+      oklch(0.90 0.008 240) 4px,
+      oklch(0.96 0.004 240) 4px,
+      oklch(0.96 0.004 240) 8px
+    ) !important;
+    opacity: 0.72;
+  }}
+
+  .slice-collapsed {{
+    background: repeating-linear-gradient(
+      45deg,
+      oklch(0.86 0.07 25),
+      oklch(0.86 0.07 25) 4px,
+      oklch(0.95 0.03 25) 4px,
+      oklch(0.95 0.03 25) 8px
+    ) !important;
+  }}
+
+  .surgery-grid {{
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 12px;
+    margin-top: 16px;
+    padding-top: 16px;
+    border-top: 1px solid var(--border);
+  }}
+
+  .surgery-toggle {{
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 12px 14px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    background: var(--surface-subtle);
+    cursor: pointer;
+    user-select: none;
+  }}
+  .surgery-toggle.active {{ background: var(--accent-bg); border-color: var(--accent); }}
+  .surgery-toggle-top {{ display: flex; align-items: center; justify-content: space-between; gap: 8px; }}
+  .surgery-toggle input[type="checkbox"] {{ width: 16px; height: 16px; accent-color: var(--accent); margin: 0; cursor: pointer; }}
+  .surgery-name {{ font-weight: 600; font-size: 14px; line-height: 1.3; }}
+  .surgery-impact {{ font-family: var(--mono); font-size: 12px; color: var(--ink-muted); font-variant-numeric: tabular-nums; }}
+
+  .preset-row {{
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 10px;
+    margin-top: 14px;
+  }}
+  .preset-group {{ display: flex; gap: 8px; flex-wrap: wrap; }}
+
+  .split-grid {{
+    display: grid;
+    grid-template-columns: minmax(0, 0.95fr) minmax(0, 1.35fr);
+    gap: 20px;
+    margin-top: 20px;
+    align-items: start;
+  }}
+
+  .panel-flat {{
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    overflow: hidden;
+  }}
+
+  .panel-header {{
+    padding: 14px 18px;
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+  }}
+
+  .list-row {{ padding: 14px 18px; border-bottom: 1px solid var(--border); cursor: pointer; }}
+  .list-row:last-child {{ border-bottom: none; }}
+  .list-row:hover {{ background: var(--surface-subtle); }}
+  .list-row.active-row {{ background: var(--accent-bg); }}
+  .row-head {{ display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 4px; }}
+
+  .badge {{
+    display: inline-block;
+    padding: 2px 8px;
+    border-radius: 4px;
+    font-size: 12px;
+    font-weight: 600;
+    font-family: var(--mono);
+    white-space: nowrap;
+  }}
+  .b-critical {{ background: var(--critical-bg); color: var(--critical); }}
+  .b-high {{ background: var(--warn-bg); color: var(--warn); }}
+  .b-medium {{ background: var(--accent-bg); color: var(--accent); }}
+  .b-low {{ background: var(--surface-subtle); color: var(--ink-muted); }}
+  .b-keep {{ background: var(--healthy-bg); color: var(--healthy); }}
+  .b-excised {{ background: oklch(0.92 0.008 240); color: var(--ink-muted); text-decoration: line-through; }}
+  .b-collapsed {{ background: var(--critical-bg); color: var(--critical); }}
+  .b-trimmed {{ background: var(--warn-bg); color: var(--warn); }}
+  .b-pinned_source {{ background: var(--accent-bg); color: var(--accent); }}
+
+  .finding-title {{ font-weight: 600; font-size: 14px; line-height: 1.35; }}
+  .finding-diag {{ font-size: 13px; color: var(--ink-muted); margin-top: 4px; }}
+  .block-preview {{
+    font-family: var(--mono);
+    font-size: 12.5px;
+    color: var(--ink-muted);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    margin-top: 4px;
+  }}
+  .block-detail {{
+    margin-top: 10px;
+    padding: 12px;
+    background: var(--surface-subtle);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    font-family: var(--mono);
+    font-size: 12.5px;
+    line-height: 1.55;
+    white-space: pre-wrap;
+    word-break: break-word;
+    max-height: 280px;
+    overflow-y: auto;
+  }}
+
+  .filter-bar {{ display: flex; gap: 6px; flex-wrap: wrap; }}
+  .filter-btn {{
+    height: 28px;
+    padding: 0 10px;
+    font-size: 12.5px;
+    border: 1px solid var(--border);
+    background: var(--surface);
+    color: var(--ink-muted);
+    cursor: pointer;
+    border-radius: 5px;
+  }}
+  .filter-btn.active {{ background: var(--ink); border-color: var(--ink); color: var(--surface); }}
+
+  .anatomy-strip {{
+    display: flex;
+    flex-wrap: wrap;
+    gap: 16px;
+    padding-top: 12px;
+    margin-top: 12px;
+    border-top: 1px solid var(--border);
+    font-size: 13px;
+    font-family: var(--mono);
+    color: var(--ink-muted);
+  }}
+
+  @media (max-width: 1024px) {{
+    .kpi-grid {{ grid-template-columns: repeat(2, minmax(0, 1fr)); }}
+    .surgery-grid {{ grid-template-columns: repeat(2, minmax(0, 1fr)); }}
+    .split-grid {{ grid-template-columns: 1fr; }}
+  }}
+  @media (max-width: 640px) {{
+    .shell {{ padding: 16px; }}
+    .kpi-grid, .surgery-grid {{ grid-template-columns: 1fr; }}
+    .kpi {{ border-right: none; border-bottom: 1px solid var(--border); }}
+  }}
+</style>
+</head>
+<body>
+<div class="shell">
+  <header class="topbar">
+    <div class="brand">
+      <h1>ContextMRI v2.0</h1>
+      <div class="meta-strip" id="metaStrip"></div>
+    </div>
+    <div class="controls-right">
+      <select id="modelSelect" class="model-select" aria-label="选择计价模型"></select>
+      <button type="button" class="btn" id="cacheSafeBtn">Cache-Safe 零前缀击穿</button>
+      <select id="exportFmt" class="model-select" aria-label="导出协议格式">
+        <option value="openai">OpenAI Chat</option>
+        <option value="anthropic">Anthropic Messages</option>
+        <option value="responses">OpenAI Responses</option>
+      </select>
+      <button type="button" class="btn btn-primary" id="exportBtn">导出净化 JSON</button>
+    </div>
+  </header>
+
+  <section class="kpi-grid" aria-label="核心诊断与手术指标">
+    <div class="kpi">
+      <div class="kpi-label">窗口上下文 Token</div>
+      <div class="kpi-value" id="kpiTokens">-</div>
+      <div class="kpi-delta" id="kpiTokensDelta">-</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label">KV 缓存口径净节省</div>
+      <div class="kpi-value" id="kpiCost">-</div>
+      <div class="kpi-delta" id="kpiCostDelta">-</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label">有效信号密度</div>
+      <div class="kpi-value" id="kpiDensity">-</div>
+      <div class="kpi-delta" id="kpiDensityDelta">-</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label">核心禁令位置留存</div>
+      <div class="kpi-value" id="kpiAttention">-</div>
+      <div class="kpi-delta" id="kpiAttentionDelta">-</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label">上下文健康分</div>
+      <div class="kpi-value" id="kpiHealth">-</div>
+      <div class="kpi-delta" id="kpiHealthDelta">-</div>
+    </div>
+  </section>
+
+  <section class="cache-bar" id="cacheBar" aria-label="KV Prompt Cache 经济学诊断">
+    <div class="cache-metrics" id="cacheMetrics"></div>
+    <div class="cache-explain" id="cacheExplain"></div>
+  </section>
+
+  <section class="section">
+    <div class="section-head">
+      <h2 class="section-title">Lost-in-the-Middle 位置注意力风险曲线与上下文切片热力带</h2>
+      <div class="legend">
+        <span class="legend-item"><span class="swatch" style="background:oklch(0.54 0.13 168)"></span>系统 / 用户 / 有效信号</span>
+        <span class="legend-item"><span class="swatch" style="background:oklch(0.62 0.15 72)"></span>冗长工具回执</span>
+        <span class="legend-item"><span class="swatch" style="background:oklch(0.55 0.19 25)"></span>报错死循环 / 低谷禁令</span>
+        <span class="legend-item"><span class="swatch" style="background:oklch(0.49 0.14 255)"></span>锚定规则</span>
+        <span class="legend-item"><span class="swatch" style="background:oklch(0.76 0.01 240)"></span>已切除死空间</span>
+      </div>
+    </div>
+
+    <div class="mri-stage">
+      <svg id="attentionSvg" class="curve-svg" viewBox="0 0 1000 196" preserveAspectRatio="none" role="img" aria-label="位置注意力风险曲线"></svg>
+
+      <div class="band-row">
+        <div class="band-meta">
+          <span>手术前切片分布（按 Token 占比等宽）</span>
+          <span class="num" id="beforeBandStat">-</span>
+        </div>
+        <div class="band-track" id="beforeBand"></div>
+      </div>
+
+      <div class="band-row">
+        <div class="band-meta">
+          <span>手术后净化分布（与原窗口等比缩放）</span>
+          <span class="num" id="afterBandStat">-</span>
+        </div>
+        <div style="width:100%;background:var(--surface-subtle);border-radius:5px;padding:0;border:1px solid var(--border);overflow:hidden;">
+          <div class="band-track band-track-after" id="afterBand" style="border:none;border-radius:0;"></div>
+        </div>
+      </div>
+
+      <div class="anatomy-strip" id="anatomyStrip"></div>
+    </div>
+
+    <div class="surgery-grid" id="surgeryGrid"></div>
+
+    <div class="preset-row">
+      <div class="preset-group">
+        <button type="button" class="btn" id="presetAll">全部启用</button>
+        <button type="button" class="btn" id="presetCacheSafe">Cache-Safe 仅锚定禁令</button>
+        <button type="button" class="btn" id="presetSafe">清理死空间与锚定</button>
+        <button type="button" class="btn" id="presetReset">重置原始态</button>
+      </div>
+      <div class="meta-strip" id="surgeryNote"></div>
+    </div>
+  </section>
+
+  <section class="split-grid">
+    <div class="panel-flat">
+      <div class="panel-header">
+        <h2 class="section-title" id="findingsHeading">病理病灶清单</h2>
+        <span class="num" style="font-size:13px;color:var(--ink-muted);" id="wasteSummary"></span>
+      </div>
+      <div id="findingsList"></div>
+    </div>
+
+    <div class="panel-flat">
+      <div class="panel-header">
+        <h2 class="section-title">上下文切片检视</h2>
+        <div class="filter-bar" id="filterBar">
+          <button type="button" class="filter-btn active" data-filter="all">全部</button>
+          <button type="button" class="filter-btn" data-filter="pathology">仅病灶块</button>
+          <button type="button" class="filter-btn" data-filter="constraint">含禁令</button>
+          <button type="button" class="filter-btn" data-filter="tool">仅工具</button>
+        </div>
+      </div>
+      <div id="blocksList"></div>
+    </div>
+  </section>
+</div>
+
+<script>
+const MRI_DATA = {json_blob};
+
+const state = {{
+  bits: MRI_DATA.default_bits.split(""),
+  cacheMode: MRI_DATA.default_cache_mode || "standard",
+  model: MRI_DATA.meta.model_name,
+  selectedBlock: null,
+  blockFilter: "all",
+}};
+
+function attnCurve(p) {{
+  const primacy = Math.exp(-7.5 * p);
+  const recency = 0.94 * Math.exp(-6.5 * (1 - p));
+  const asym = 0.22 + 0.78 * Math.max(primacy, recency);
+  const lf = MRI_DATA.meta.length_risk_factor || 1.0;
+  return Math.min(1.0, Math.max(0.22, 1.0 - lf * (1.0 - asym)));
+}}
+
+function currentKey() {{ return state.bits.join(""); }}
+
+function currentSim() {{
+  const tbl = state.cacheMode === "cache_safe" ? MRI_DATA.matrix_cache_safe : MRI_DATA.matrix;
+  return tbl[currentKey()] || tbl["0000"];
+}}
+
+function modelSpec(model) {{
+  return MRI_DATA.models[model] || {{ input_per_m: 3.0, cache_read_per_m: 0.30, cache_write_per_m: 3.75, context_limit: 200000 }};
+}}
+
+function computeDynamicCacheEcon(sim, model) {{
+  const spec = modelSpec(model);
+  const c = sim.cache || {{}};
+  const hit = c.hit_rate ?? MRI_DATA.meta.cache_hit_rate ?? 0.85;
+  const busted = c.busted_prefix_tokens || 0;
+  const writeDelta = Math.max(0, spec.cache_write_per_m - spec.cache_read_per_m);
+  const penalty = (busted * hit * writeDelta) / 1e6;
+  const blended = hit * spec.cache_read_per_m + (1 - hit) * spec.input_per_m;
+  const perTurnCached = (sim.tokens_saved * blended) / 1e6;
+  const perTurnUncached = (sim.tokens_saved * spec.input_per_m) / 1e6;
+  const netCached = perTurnCached * sim.projected_turns - penalty;
+  const uncachedTotal = perTurnUncached * sim.projected_turns;
+  let breakEven = 0;
+  let verdict = "NO_OP";
+  if (sim.applied_actions.length === 0) {{
+    verdict = "NO_OP";
+    breakEven = 0;
+  }} else if (busted === 0) {{
+    verdict = "CACHE_SAFE_IMMEDIATE";
+    breakEven = 0;
+  }} else if (perTurnCached <= 0) {{
+    verdict = "CACHE_TRAP";
+    breakEven = null;
+  }} else {{
+    breakEven = Math.max(1, Math.ceil(penalty / perTurnCached));
+    if (breakEven <= 3) verdict = "NET_WIN_FAST";
+    else if (breakEven <= sim.projected_turns) verdict = "AMORTIZES_IN_HORIZON";
+    else verdict = "CACHE_TRAP";
+  }}
+  return {{ hit, busted, penalty, netCached, uncachedTotal, breakEven, verdict, prefixPct: c.prefix_preserved_pct ?? 100, firstMut: c.first_mutated }};
+}}
+
+function fmtUsd(usd, signed = false) {{
+  const abs = Math.abs(usd);
+  const str = abs >= 0.1 ? abs.toFixed(3) : abs.toFixed(4);
+  if (!signed) return (usd < 0 ? "-$" : "$") + str;
+  return (usd >= 0 ? "+$" : "-$") + str;
+}}
+
+function escapeHtml(str) {{
+  return String(str || "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}}
+
+function sliceColor(blk, disp) {{
+  if (disp === "excised") return "oklch(0.84 0.01 240)";
+  if (disp === "collapsed") return "oklch(0.68 0.14 25)";
+  if (blk.has_constraint && blk.zone === "middle_trough") {{
+    return disp === "pinned_source" ? "oklch(0.55 0.14 255)" : "oklch(0.55 0.19 25)";
+  }}
+  if (blk.pathologies.includes("retry_spiral") || blk.pathologies.includes("dangling_tool_call") || blk.is_error) return "oklch(0.58 0.18 25)";
+  if (blk.pathologies.includes("stale_tool_bloat")) return "oklch(0.68 0.13 55)";
+  if (blk.pathologies.includes("verbose_tool_output") || disp === "trimmed") return "oklch(0.66 0.14 78)";
+  if (blk.type === "system") return "oklch(0.49 0.14 255)";
+  if (blk.type === "tool_result" || blk.type === "tool_call") return "oklch(0.64 0.07 205)";
+  return "oklch(0.58 0.11 168)";
+}}
+
+function reconstructMessagesForExport(sim) {{
+  if (sim.msg_refs) {{
+    return sim.msg_refs.map(ref => {{
+      const msg = {{ role: ref.role, content: ref.c === null ? null : MRI_DATA.text_pool[ref.c] }};
+      if (ref.tool_calls) msg.tool_calls = ref.tool_calls;
+      if (ref.tool_call_id) msg.tool_call_id = ref.tool_call_id;
+      if (ref.name) msg.name = ref.name;
+      return msg;
+    }});
+  }}
+  // Mega-trace lightweight client-side reconstruction
+  const msgs = [];
+  for (const b of MRI_DATA.blocks) {{
+    const d = sim.dispositions[String(b.index)] || "keep";
+    if (d === "excised" || d === "collapsed" || b.type === "thinking") continue;
+    const text = (d === "trimmed" && b.tc_ref !== null) ? MRI_DATA.text_pool[b.tc_ref] : MRI_DATA.text_pool[b.c_ref];
+    if (b.type === "system") msgs.push({{ role: "system", content: text }});
+    else if (b.type === "user") msgs.push({{ role: "user", content: text }});
+    else if (b.type === "assistant") msgs.push({{ role: "assistant", content: text }});
+    else if (b.type === "tool_call") {{
+      msgs.push({{
+        role: "assistant",
+        content: null,
+        tool_calls: [{{ id: b.tool_call_id || `call_${{b.index}}`, type: "function", function: {{ name: b.tool_name || "tool", arguments: JSON.stringify(b.tool_input || {{}}) }} }}]
+      }});
+    }} else if (b.type === "tool_result") {{
+      msgs.push({{ role: "tool", tool_call_id: b.tool_call_id || `call_${{b.index}}`, name: b.tool_name || "tool", content: text }});
+    }}
+  }}
+  return msgs;
+}}
+
+function toAnthropicExport(openaiMsgs) {{
+  const system = [];
+  const messages = [];
+  const pushMsg = (role, blocks) => {{
+    if (!blocks.length) return;
+    if (messages.length && messages[messages.length - 1].role === role) {{
+      messages[messages.length - 1].content.push(...blocks);
+    }} else {{
+      messages.push({{ role, content: [...blocks] }});
+    }}
+  }};
+  for (const m of openaiMsgs) {{
+    if (m.role === "system" || m.role === "developer") {{
+      if (m.content) system.push({{ type: "text", text: m.content }});
+    }} else if (m.role === "user") {{
+      if (m.content) pushMsg("user", [{{ type: "text", text: m.content }}]);
+    }} else if (m.role === "assistant") {{
+      const blks = [];
+      if (m.content) blks.push({{ type: "text", text: m.content }});
+      for (const tc of (m.tool_calls || [])) {{
+        let parsed = {{}};
+        try {{ parsed = JSON.parse(tc.function.arguments || "{{}}"); }} catch {{ parsed = {{ raw: tc.function.arguments }}; }}
+        blks.push({{ type: "tool_use", id: tc.id, name: tc.function.name, input: parsed }});
+      }}
+      pushMsg("assistant", blks);
+    }} else if (m.role === "tool") {{
+      pushMsg("user", [{{ type: "tool_result", tool_use_id: m.tool_call_id, content: m.content || "" }}]);
+    }}
+  }}
+  if (system.length) system[system.length - 1].cache_control = {{ type: "ephemeral" }};
+  return {{ schema: "context-mri/sanitized-messages/v2-anthropic", model: state.model, system, messages }};
+}}
+
+function toResponsesExport(openaiMsgs) {{
+  const instructions = [];
+  const input = [];
+  for (const m of openaiMsgs) {{
+    if (m.role === "system" || m.role === "developer") {{
+      if (m.content) instructions.push(m.content);
+    }} else if (m.role === "user") {{
+      input.push({{ type: "message", role: "user", content: [{{ type: "input_text", text: m.content || "" }}] }});
+    }} else if (m.role === "assistant") {{
+      if (m.content) input.push({{ type: "message", role: "assistant", content: [{{ type: "output_text", text: m.content }}] }});
+      for (const tc of (m.tool_calls || [])) {{
+        input.push({{ type: "function_call", call_id: tc.id, name: tc.function.name, arguments: tc.function.arguments || "{{}}" }});
+      }}
+    }} else if (m.role === "tool") {{
+      input.push({{ type: "function_call_output", call_id: m.tool_call_id, output: m.content || "" }});
+    }}
+  }}
+  return {{ schema: "context-mri/sanitized-messages/v2-responses", model: state.model, instructions: instructions.join("\\n\\n"), input }};
+}}
+
+function initStaticControls() {{
+  const meta = MRI_DATA.meta;
+  const telNote = meta.telemetry_ground_truth ? `  telemetry=${{meta.telemetry_api_calls}}calls(${{(meta.cache_hit_rate*100).toFixed(1)}}%hit)` : "";
+  document.getElementById("metaStrip").textContent =
+    `session=${{meta.session_id}}  format=${{meta.source_format}}  turns=${{meta.total_turns}}  blocks=${{meta.total_blocks}}${{telNote}}`;
+
+  const sel = document.getElementById("modelSelect");
+  const modelNames = Object.keys(MRI_DATA.models);
+  if (!modelNames.includes(state.model)) modelNames.unshift(state.model);
+  for (const m of modelNames) {{
+    const opt = document.createElement("option");
+    opt.value = m;
+    const sp = MRI_DATA.models[m];
+    opt.textContent = sp ? `${{m}} ($${{sp.input_per_m}}/M | cache $${{sp.cache_read_per_m}}/M)` : m;
+    if (m === state.model) opt.selected = true;
+    sel.appendChild(opt);
+  }}
+  sel.addEventListener("change", () => {{ state.model = sel.value; renderDynamic(); }});
+
+  const csBtn = document.getElementById("cacheSafeBtn");
+  const syncCacheBtn = () => {{
+    csBtn.classList.toggle("btn-active", state.cacheMode === "cache_safe");
+    csBtn.textContent = state.cacheMode === "cache_safe" ? "Cache-Safe 已开启" : "Cache-Safe 零前缀击穿";
+  }};
+  syncCacheBtn();
+  csBtn.addEventListener("click", () => {{
+    state.cacheMode = state.cacheMode === "cache_safe" ? "standard" : "cache_safe";
+    syncCacheBtn();
+    renderDynamic();
+  }});
+
+  document.getElementById("anatomyStrip").innerHTML = MRI_DATA.breakdown
+    .map(r => `<span>${{escapeHtml(r.category)}}: <strong>${{r.tokens.toLocaleString()}}</strong> (${{r.pct}}%)</span>`)
+    .join("");
+
+  const grid = document.getElementById("surgeryGrid");
+  MRI_DATA.actions.forEach((act, idx) => {{
+    const label = document.createElement("label");
+    label.className = "surgery-toggle";
+    label.dataset.idx = String(idx);
+    const est = act.estimated_tokens_saved > 0
+      ? `预计释放 ${{act.estimated_tokens_saved.toLocaleString()}} tok`
+      : `影响 ${{act.affected_block_indices.length}} 个规则块`;
+    label.innerHTML = `
+      <div class="surgery-toggle-top">
+        <span class="surgery-name">${{escapeHtml(act.label)}}</span>
+        <input type="checkbox" data-bit="${{idx}}" ${{state.bits[idx] === "1" ? "checked" : ""}} />
+      </div>
+      <div class="surgery-impact">${{est}}</div>
+    `;
+    const cb = label.querySelector("input");
+    cb.addEventListener("change", () => {{
+      state.bits[idx] = cb.checked ? "1" : "0";
+      renderDynamic();
+    }});
+    grid.appendChild(label);
+  }});
+
+  document.getElementById("presetAll").addEventListener("click", () => {{
+    state.bits = ["1", "1", "1", "1"];
+    syncCheckboxes();
+    renderDynamic();
+  }});
+  document.getElementById("presetCacheSafe").addEventListener("click", () => {{
+    state.cacheMode = "cache_safe";
+    state.bits = ["0", "0", "1", "0"];
+    syncCacheBtn();
+    syncCheckboxes();
+    renderDynamic();
+  }});
+  document.getElementById("presetSafe").addEventListener("click", () => {{
+    state.bits = ["1", "0", "1", "0"];
+    syncCheckboxes();
+    renderDynamic();
+  }});
+  document.getElementById("presetReset").addEventListener("click", () => {{
+    state.bits = ["0", "0", "0", "0"];
+    syncCheckboxes();
+    renderDynamic();
+  }});
+
+  document.querySelectorAll(".filter-btn").forEach(btn => {{
+    btn.addEventListener("click", () => {{
+      document.querySelectorAll(".filter-btn").forEach(b => b.classList.remove("active"));
+      btn.classList.add("active");
+      state.blockFilter = btn.dataset.filter;
+      renderBlocks();
+    }});
+  }});
+
+  document.getElementById("exportBtn").addEventListener("click", () => {{
+    const sim = currentSim();
+    const fmt = document.getElementById("exportFmt").value;
+    const baseMsgs = reconstructMessagesForExport(sim);
+    let out;
+    if (fmt === "anthropic") out = toAnthropicExport(baseMsgs);
+    else if (fmt === "responses") out = toResponsesExport(baseMsgs);
+    else {{
+      out = {{
+        schema: "context-mri/sanitized-messages/v1",
+        model: state.model,
+        cache_mode: state.cacheMode,
+        applied_surgeries: sim.applied_actions,
+        metrics: {{
+          original_tokens: sim.original_tokens,
+          cleaned_tokens: sim.cleaned_tokens,
+          tokens_saved: sim.tokens_saved,
+          reduction_pct: sim.reduction_pct,
+          health_score_before: sim.health_score_before,
+          health_score_after: sim.health_score_after,
+        }},
+        messages: baseMsgs,
+      }};
+    }}
+    const blob = new Blob([JSON.stringify(out, null, 2)], {{ type: "application/json;charset=utf-8" }});
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `${{MRI_DATA.meta.session_id}}_${{fmt}}_${{currentKey()}}.json`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  }});
+}}
+
+function syncCheckboxes() {{
+  document.querySelectorAll("#surgeryGrid input[type='checkbox']").forEach(cb => {{
+    const bit = Number(cb.dataset.bit);
+    cb.checked = state.bits[bit] === "1";
+  }});
+}}
+
+function renderAttentionCurve(sim) {{
+  const svg = document.getElementById("attentionSvg");
+  const W = 1000, H = 196, padL = 42, padR = 14, padT = 18, padB = 26;
+  const plotW = W - padL - padR;
+  const plotH = H - padT - padB;
+  const xOf = p => padL + p * plotW;
+  const yOf = a => padT + (1 - a) * plotH;
+
+  const pts = [];
+  for (let i = 0; i <= 100; i++) {{
+    const p = i / 100;
+    pts.push(`${{xOf(p).toFixed(1)}},${{yOf(attnCurve(p)).toFixed(1)}}`);
+  }}
+  const areaPts = `${{xOf(0).toFixed(1)}},${{yOf(0).toFixed(1)}} ${{pts.join(" ")}} ${{xOf(1).toFixed(1)}},${{yOf(0).toFixed(1)}}`;
+
+  const origConstraintDots = MRI_DATA.blocks
+    .filter(b => b.has_constraint)
+    .map(b => {{
+      const cx = xOf(b.mid_ratio);
+      const cy = yOf(b.attention);
+      const isBuried = b.zone === "middle_trough" && b.attention < 0.56;
+      return `<circle cx="${{cx.toFixed(1)}}" cy="${{cy.toFixed(1)}}" r="5" fill="${{isBuried ? "oklch(0.55 0.19 25)" : "oklch(0.54 0.13 168)"}}" opacity="0.38" />`;
+    }}).join("");
+
+  const postConstraintDots = sim.constraint_points
+    .map(pt => {{
+      const cx = xOf(pt.x);
+      const cy = yOf(pt.y);
+      const color = pt.pinned
+        ? "oklch(0.49 0.14 255)"
+        : (pt.zone === "middle_trough" && pt.y < 0.56 ? "oklch(0.55 0.19 25)" : "oklch(0.54 0.13 168)");
+      return `
+        <g>
+          <circle cx="${{cx.toFixed(1)}}" cy="${{cy.toFixed(1)}}" r="6.5" fill="${{color}}" stroke="#ffffff" stroke-width="2" />
+          <title>${{escapeHtml(pt.label)}} (pos=${{(pt.x*100).toFixed(1)}}%, risk_weight=${{pt.y.toFixed(2)}})</title>
+        </g>`;
+    }}).join("");
+
+  svg.innerHTML = `
+    <rect x="${{xOf(0)}}" y="${{padT}}" width="${{(xOf(0.16)-xOf(0)).toFixed(1)}}" height="${{plotH}}" fill="oklch(0.95 0.03 168 / 0.55)" />
+    <rect x="${{xOf(0.16)}}" y="${{padT}}" width="${{(xOf(0.84)-xOf(0.16)).toFixed(1)}}" height="${{plotH}}" fill="oklch(0.95 0.03 25 / 0.40)" />
+    <rect x="${{xOf(0.84)}}" y="${{padT}}" width="${{(xOf(1.0)-xOf(0.84)).toFixed(1)}}" height="${{plotH}}" fill="oklch(0.95 0.03 168 / 0.55)" />
+
+    <line x1="${{padL}}" y1="${{yOf(0.5)}}" x2="${{W-padR}}" y2="${{yOf(0.5)}}" stroke="oklch(0.82 0.01 240)" stroke-dasharray="4 4" />
+    <line x1="${{padL}}" y1="${{yOf(0.25)}}" x2="${{W-padR}}" y2="${{yOf(0.25)}}" stroke="oklch(0.86 0.01 240)" stroke-dasharray="2 4" />
+
+    <polygon points="${{areaPts}}" fill="oklch(0.52 0.11 255 / 0.12)" />
+    <polyline points="${{pts.join(" ")}}" fill="none" stroke="oklch(0.45 0.13 255)" stroke-width="2.4" />
+
+    ${{origConstraintDots}}
+    ${{postConstraintDots}}
+
+    <text x="${{xOf(0.08)}}" y="${{padT + 14}}" text-anchor="middle" font-size="11.5" fill="oklch(0.42 0.10 168)" font-family="var(--mono)">Primacy</text>
+    <text x="${{xOf(0.50)}}" y="${{padT + 14}}" text-anchor="middle" font-size="11.5" fill="oklch(0.48 0.14 25)" font-family="var(--mono)">Lost-in-the-Middle Trough (Heuristic)</text>
+    <text x="${{xOf(0.92)}}" y="${{padT + 14}}" text-anchor="middle" font-size="11.5" fill="oklch(0.42 0.10 168)" font-family="var(--mono)">Recency</text>
+
+    <text x="${{padL - 8}}" y="${{yOf(1.0) + 4}}" text-anchor="end" font-size="11" fill="oklch(0.50 0.015 245)" font-family="var(--mono)">1.0</text>
+    <text x="${{padL - 8}}" y="${{yOf(0.5) + 4}}" text-anchor="end" font-size="11" fill="oklch(0.50 0.015 245)" font-family="var(--mono)">0.5</text>
+    <text x="${{padL - 8}}" y="${{yOf(0.22) + 4}}" text-anchor="end" font-size="11" fill="oklch(0.50 0.015 245)" font-family="var(--mono)">0.2</text>
+
+    <text x="${{xOf(0)}}" y="${{H - 6}}" text-anchor="start" font-size="11" fill="oklch(0.50 0.015 245)" font-family="var(--mono)">0%</text>
+    <text x="${{xOf(0.5)}}" y="${{H - 6}}" text-anchor="middle" font-size="11" fill="oklch(0.50 0.015 245)" font-family="var(--mono)">50% Window Position</text>
+    <text x="${{xOf(1)}}" y="${{H - 6}}" text-anchor="end" font-size="11" fill="oklch(0.50 0.015 245)" font-family="var(--mono)">100%</text>
+  `;
+}}
+
+function renderBands(sim) {{
+  const totalBefore = Math.max(1, MRI_DATA.meta.total_tokens);
+  const beforeBand = document.getElementById("beforeBand");
+  beforeBand.innerHTML = MRI_DATA.blocks.map(b => {{
+    const disp = sim.dispositions[String(b.index)] || "keep";
+    const pct = (b.tokens / totalBefore) * 100;
+    const cls = ["slice"];
+    if (disp === "excised") cls.push("slice-excised");
+    if (disp === "collapsed") cls.push("slice-collapsed");
+    if (state.selectedBlock === b.index) cls.push("selected");
+    const color = sliceColor(b, disp);
+    return `<div class="${{cls.join(" ")}}" data-block="${{b.index}}" style="width:${{pct.toFixed(3)}}%;background:${{color}};" title="#${{b.index}} ${{b.type}} (${{b.tokens}} tok) [${{disp}}]"></div>`;
+  }}).join("");
+
+  beforeBand.querySelectorAll(".slice").forEach(el => {{
+    el.addEventListener("click", () => {{
+      const idx = Number(el.dataset.block);
+      state.selectedBlock = state.selectedBlock === idx ? null : idx;
+      renderDynamic();
+      const targetRow = document.querySelector(`[data-row-block="${{idx}}"]`);
+      if (targetRow) targetRow.scrollIntoView({{ behavior: "smooth", block: "nearest" }});
+    }});
+  }});
+
+  document.getElementById("beforeBandStat").textContent = `${{sim.original_tokens.toLocaleString()}} tok (100.0%)`;
+
+  const afterWidthPct = Math.min(100, Math.max(2, (sim.cleaned_tokens / totalBefore) * 100));
+  const afterBand = document.getElementById("afterBand");
+  afterBand.style.width = `${{afterWidthPct.toFixed(2)}}%`;
+  const totalAfter = Math.max(1, sim.cleaned_tokens);
+  afterBand.innerHTML = sim.cleaned_band.map(cb => {{
+    const pct = (cb.tokens / totalAfter) * 100;
+    let color = "oklch(0.58 0.11 168)";
+    if (cb.origin === "pin_constraints_to_edges" || cb.type === "system") color = "oklch(0.49 0.14 255)";
+    else if (cb.origin === "trim_verbose_tool_outputs") color = "oklch(0.64 0.12 145)";
+    else if (cb.origin === "collapse_retry_spirals") color = "oklch(0.62 0.12 85)";
+    else if (cb.type === "tool_result" || cb.type === "tool_call") color = "oklch(0.64 0.07 205)";
+    return `<div class="slice" style="width:${{pct.toFixed(3)}}%;background:${{color}};" title="${{cb.type}} (${{cb.tokens}} tok)"></div>`;
+  }}).join("");
+
+  document.getElementById("afterBandStat").textContent =
+    `${{sim.cleaned_tokens.toLocaleString()}} tok (${{(100 - sim.reduction_pct).toFixed(1)}}%)`;
+}}
+
+function renderFindings() {{
+  const list = document.getElementById("findingsList");
+  document.getElementById("findingsHeading").textContent = `病理病灶清单 (${{MRI_DATA.findings.length}})`;
+  document.getElementById("wasteSummary").textContent = `总浪费 ${{MRI_DATA.meta.wasted_tokens.toLocaleString()}} tok`;
+
+  if (!MRI_DATA.findings.length) {{
+    list.innerHTML = `<div class="list-row">未检出明显病灶。</div>`;
+    return;
+  }}
+
+  list.innerHTML = MRI_DATA.findings.slice(0, 60).map(f => {{
+    const blkText = !f.block_indices.length
+      ? "Global"
+      : (f.block_indices.length === 1
+        ? `#${{f.block_indices[0]}}`
+        : `#${{f.block_indices[0]}}–#${{f.block_indices[f.block_indices.length - 1]}} (${{f.block_indices.length}} blocks)`);
+    const wasteBadge = f.wasted_tokens > 0 ? `<span class="num">-${{f.wasted_tokens.toLocaleString()}} tok</span>` : `<span class="num">Structural Risk</span>`;
+    return `
+      <div class="list-row" data-jump="${{f.block_indices[0] ?? 0}}">
+        <div class="row-head">
+          <div>
+            <span class="badge b-${{f.severity}}">${{f.severity.toUpperCase()}}</span>
+            <span class="num" style="font-size:12px;color:var(--ink-muted);margin-left:6px;">${{escapeHtml(f.pathology_type)}}</span>
+          </div>
+          <div style="font-size:12.5px;color:var(--ink-muted);">${{blkText}} | ${{wasteBadge}}</div>
+        </div>
+        <div class="finding-title">${{escapeHtml(f.title)}}</div>
+        <div class="finding-diag">${{escapeHtml(f.diagnosis)}}</div>
+      </div>
+    `;
+  }}).join("");
+
+  list.querySelectorAll("[data-jump]").forEach(row => {{
+    row.addEventListener("click", () => {{
+      const idx = Number(row.dataset.jump);
+      state.selectedBlock = idx;
+      state.blockFilter = "all";
+      document.querySelectorAll(".filter-btn").forEach(b => b.classList.toggle("active", b.dataset.filter === "all"));
+      renderDynamic();
+      const targetRow = document.querySelector(`[data-row-block="${{idx}}"]`);
+      if (targetRow) targetRow.scrollIntoView({{ behavior: "smooth", block: "center" }});
+    }});
+  }});
+}}
+
+function renderBlocks() {{
+  const sim = currentSim();
+  const container = document.getElementById("blocksList");
+  const filtered = MRI_DATA.blocks.filter(b => {{
+    if (state.blockFilter === "pathology") return b.pathologies.length > 0;
+    if (state.blockFilter === "constraint") return b.has_constraint;
+    if (state.blockFilter === "tool") return b.type === "tool_call" || b.type === "tool_result";
+    return true;
+  }});
+
+  container.innerHTML = filtered.slice(0, 120).map(b => {{
+    const disp = sim.dispositions[String(b.index)] || "keep";
+    const isSel = state.selectedBlock === b.index;
+    const tagExtra = b.tool_name ? ` ${{escapeHtml(b.tool_name)}}${{b.tool_target ? "(" + escapeHtml(b.tool_target.slice(0, 38)) + ")" : ""}}` : "";
+    const detailText = (disp === "trimmed" && b.tc_ref !== null) ? MRI_DATA.text_pool[b.tc_ref] : MRI_DATA.text_pool[b.c_ref];
+    const detailHtml = isSel ? `<div class="block-detail">${{escapeHtml(detailText)}}</div>` : "";
+    return `
+      <div class="list-row ${{isSel ? "active-row" : ""}}" data-row-block="${{b.index}}">
+        <div class="row-head">
+          <div>
+            <span class="num" style="font-weight:600;">#${{b.index}}</span>
+            <span class="num" style="font-size:12.5px;color:var(--ink-muted);margin-left:6px;">T${{b.turn}} ${{escapeHtml(b.type)}}${{tagExtra}}</span>
+          </div>
+          <div style="display:flex;align-items:center;gap:8px;">
+            <span class="num" style="font-size:12.5px;color:var(--ink-muted);">attn=${{b.attention.toFixed(2)}}</span>
+            <span class="num" style="font-size:13px;font-weight:600;">${{b.tokens.toLocaleString()}} tok</span>
+            <span class="badge b-${{disp}}">${{disp.toUpperCase()}}</span>
+          </div>
+        </div>
+        <div class="block-preview">${{escapeHtml(b.preview)}}</div>
+        ${{detailHtml}}
+      </div>
+    `;
+  }}).join("");
+
+  container.querySelectorAll("[data-row-block]").forEach(row => {{
+    row.addEventListener("click", () => {{
+      const idx = Number(row.dataset.rowBlock);
+      state.selectedBlock = state.selectedBlock === idx ? null : idx;
+      renderDynamic();
+    }});
+  }});
+}}
+
+function renderDynamic() {{
+  const sim = currentSim();
+  const ce = computeDynamicCacheEcon(sim, state.model);
+
+  document.querySelectorAll("#surgeryGrid .surgery-toggle").forEach(el => {{
+    const idx = Number(el.dataset.idx);
+    el.classList.toggle("active", state.bits[idx] === "1");
+  }});
+
+  document.getElementById("kpiTokens").textContent = sim.cleaned_tokens.toLocaleString();
+  const tokDeltaEl = document.getElementById("kpiTokensDelta");
+  if (sim.tokens_saved > 0) {{
+    tokDeltaEl.className = "kpi-delta delta-good";
+    tokDeltaEl.textContent = `-${{sim.tokens_saved.toLocaleString()}} tok (-${{sim.reduction_pct.toFixed(1)}}%)`;
+  }} else if (sim.tokens_saved < 0) {{
+    tokDeltaEl.className = "kpi-delta delta-warn";
+    tokDeltaEl.textContent = `+${{Math.abs(sim.tokens_saved).toLocaleString()}} tok (锚点开销)`;
+  }} else {{
+    tokDeltaEl.className = "kpi-delta";
+    tokDeltaEl.textContent = `原始基线 ${{sim.original_tokens.toLocaleString()}} tok`;
+  }}
+
+  document.getElementById("kpiCost").textContent = fmtUsd(ce.netCached, true);
+  const costDeltaEl = document.getElementById("kpiCostDelta");
+  costDeltaEl.className = ce.verdict === "CACHE_TRAP" ? "kpi-delta delta-bad" : (ce.netCached > 0 ? "kpi-delta delta-good" : "kpi-delta");
+  costDeltaEl.textContent = `未缓存理论 ${{fmtUsd(ce.uncachedTotal)}} (${{sim.projected_turns}}轮)`;
+
+  document.getElementById("kpiDensity").textContent = `${{(sim.signal_density_after * 100).toFixed(1)}}%`;
+  const densEl = document.getElementById("kpiDensityDelta");
+  densEl.className = sim.signal_density_gain_pp > 0 ? "kpi-delta delta-good" : "kpi-delta";
+  densEl.textContent = `原 ${{(sim.signal_density_before * 100).toFixed(1)}}% (${{sim.signal_density_gain_pp >= 0 ? "+" : ""}}${{sim.signal_density_gain_pp.toFixed(1)}} pp)`;
+
+  document.getElementById("kpiAttention").textContent = sim.constraint_attention_after.toFixed(2);
+  const attnDiff = sim.constraint_attention_after - sim.constraint_attention_before;
+  const attnEl = document.getElementById("kpiAttentionDelta");
+  attnEl.className = attnDiff > 0.05 ? "kpi-delta delta-good" : (sim.constraint_attention_after < 0.56 ? "kpi-delta delta-bad" : "kpi-delta");
+  attnEl.textContent = `原 ${{sim.constraint_attention_before.toFixed(2)}} (${{attnDiff >= 0 ? "+" : ""}}${{attnDiff.toFixed(2)}})`;
+
+  document.getElementById("kpiHealth").textContent = `${{sim.health_score_after}} / 100`;
+  const hDiff = sim.health_score_after - sim.health_score_before;
+  const hEl = document.getElementById("kpiHealthDelta");
+  hEl.className = hDiff > 0 ? "kpi-delta delta-good" : (sim.health_score_after < 52 ? "kpi-delta delta-bad" : "kpi-delta");
+  hEl.textContent = `原 ${{sim.health_score_before}} (${{hDiff >= 0 ? "+" : ""}}${{hDiff}} 分)`;
+
+  // KV Cache Economics Strip
+  const cacheBar = document.getElementById("cacheBar");
+  cacheBar.className = "cache-bar" + (ce.verdict === "CACHE_TRAP" ? " trap" : (ce.verdict === "CACHE_SAFE_IMMEDIATE" ? " safe" : ""));
+  const badgeCls = ce.verdict === "CACHE_TRAP" ? "b-critical" : (ce.verdict === "CACHE_SAFE_IMMEDIATE" || ce.verdict === "NET_WIN_FAST" ? "b-keep" : "b-medium");
+  const beLabel = ce.breakEven === null ? "无法回本" : `${{ce.breakEven}} 轮回本`;
+  const hitSrc = MRI_DATA.meta.telemetry_ground_truth ? "实测" : "稳态估算";
+  document.getElementById("cacheMetrics").innerHTML = `
+    <span class="badge ${{badgeCls}}">${{ce.verdict}}</span>
+    <span>KV 命中率 <strong>${{(ce.hit * 100).toFixed(1)}}%</strong> (${{hitSrc}})</span>
+    <span>前缀保活 <strong>${{ce.prefixPct.toFixed(1)}}%</strong></span>
+    <span>缓存重写罚金 <strong>${{fmtUsd(ce.penalty)}}</strong></span>
+    <span><strong>${{beLabel}}</strong></span>
+  `;
+  const explainMap = {{
+    NO_OP: "未执行手术，热前缀 100% 保持完整。",
+    CACHE_SAFE_IMMEDIATE: "零前缀击穿：系统前缀原封不动，仅尾部追加约束锚点，即时收益零罚金。",
+    NET_WIN_FAST: `改动块 #${{ce.firstMut}} 后仅需 ${{ce.breakEven}} 轮即摊销缓存重写代价，${{sim.projected_turns}} 轮净省 ${{fmtUsd(ce.netCached)}}。`,
+    AMORTIZES_IN_HORIZON: `改动块 #${{ce.firstMut}} 需连续再聊 ${{ce.breakEven}} 轮才能摊平缓存重建罚金，适合中长程延续会话。`,
+    CACHE_TRAP: `高缓存命中率下改动块 #${{ce.firstMut}} 会击穿 ${{ce.busted.toLocaleString()}} tok 热缓存，回本轮数超过剩余 ${{sim.projected_turns}} 轮；建议点“Cache-Safe 仅锚定禁令”。`,
+  }};
+  document.getElementById("cacheExplain").textContent = explainMap[ce.verdict] || "";
+
+  document.getElementById("surgeryNote").textContent = sim.notes.length
+    ? sim.notes.join("  |  ")
+    : "当前未启用任何手术，显示原始扫描态";
+
+  renderAttentionCurve(sim);
+  renderBands(sim);
+  renderBlocks();
+}}
+
+initStaticControls();
+renderFindings();
+renderDynamic();
+</script>
+</body>
+</html>
+"""
+
+
+def write_html_report(
+    report: MRIScanReport,
+    output_path: str | Path,
+    *,
+    default_actions: Optional[list[str]] = None,
+    default_cache_mode: CacheModeLiteral = "standard",
+) -> Path:
+    """Render and write the single-file interactive HTML report as UTF-8 without BOM."""
+    out = Path(output_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    html_text = render_html_report(
+        report,
+        default_actions=default_actions,
+        default_cache_mode=default_cache_mode,
+    )
+    out.write_text(html_text, encoding="utf-8")
+    return out

@@ -1,0 +1,59 @@
+name: "ContextMRI MCP Schema CI Gate"
+description: "Audit MCP server tool schemas for token tax, missing pagination caps, and semantic collisions in CI."
+inputs:
+  tools-json:
+    description: "Path to a static MCP tools/list JSON file."
+    required: false
+    default: ""
+  schema-dir:
+    description: "Directory containing per-tool JSON schema files."
+    required: false
+    default: ""
+  stdio-command:
+    description: "Live stdio MCP server command (space-separated)."
+    required: false
+    default: ""
+  max-schema-tokens:
+    description: "Fail CI if total schema tokens per turn exceed this budget."
+    required: false
+    default: "3000"
+  max-collisions:
+    description: "Fail CI if semantic tool description collisions exceed this count."
+    required: false
+    default: "0"
+  min-health:
+    description: "Fail CI if MCP schema health score drops below this threshold."
+    required: false
+    default: "80"
+  html-out:
+    description: "Optional path to write the interactive single-file HTML MCP report."
+    required: false
+    default: ""
+
+runs:
+  using: "composite"
+  steps:
+    - name: Install ContextMRI
+      shell: bash
+      run: pip install --quiet "${{ github.action_path }}"
+    - name: Run MCP Schema CI Gate
+      shell: bash
+      run: |
+        ARGS=(
+          "--max-schema-tokens" "${{ inputs.max-schema-tokens }}"
+          "--max-collisions" "${{ inputs.max-collisions }}"
+          "--min-health" "${{ inputs.min-health }}"
+        )
+        if [[ -n "${{ inputs.html-out }}" ]]; then
+          ARGS+=("--html" "${{ inputs.html-out }}")
+        fi
+        if [[ -n "${{ inputs.tools-json }}" ]]; then
+          python -B -X utf8 -m context_mri audit-mcp --tools-json "${{ inputs.tools-json }}" "${ARGS[@]}"
+        elif [[ -n "${{ inputs.schema-dir }}" ]]; then
+          python -B -X utf8 -m context_mri audit-mcp --schema-dir "${{ inputs.schema-dir }}" "${ARGS[@]}"
+        elif [[ -n "${{ inputs.stdio-command }}" ]]; then
+          python -B -X utf8 -m context_mri audit-mcp "${ARGS[@]}" -- ${{ inputs.stdio-command }}
+        else
+          echo "Provide one of: tools-json, schema-dir, or stdio-command"
+          exit 1
+        fi
