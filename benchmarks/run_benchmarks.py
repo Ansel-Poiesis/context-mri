@@ -21,9 +21,12 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from context_mri.analyzer import analyze_trace
+from context_mri.guard import ContextGuard
 from context_mri.mcp_auditor import audit_mcp_tool_definitions, build_fleet_report
+from context_mri.mcp_proxy import META_TOOLS
 from context_mri.replay import run_ab_replay
 from context_mri.surgeon import apply_surgery
+from context_mri.tokenizer import estimate_tokens
 
 
 def _build_synthetic_mcp_fleet() -> tuple[list, list]:
@@ -131,6 +134,19 @@ def run_all_benchmarks(*, write_markdown: bool = True) -> dict:
     fleet = build_fleet_report(srv_reports, tagged)
     mcp_ms = round((time.perf_counter() - t1) * 1000.0, 1)
 
+    proxy_meta_tokens = sum(estimate_tokens(t) for t in META_TOOLS)
+    proxy_reduction_pct = (
+        round((1.0 - proxy_meta_tokens / fleet.total_schema_tokens) * 100.0, 1)
+        if fleet.total_schema_tokens > 0
+        else 0.0
+    )
+
+    # ContextGuard runtime middleware overhead check
+    demo_rep = analyze_trace(ROOT / "examples" / "bloated_agent_session.jsonl")
+    raw_msgs = apply_surgery(demo_rep, []).cleaned_messages
+    guard = ContextGuard(model="claude-sonnet-4-5", policy="auto", projected_turns=2, assumed_cache_hit_rate=0.98)
+    _opt, guard_dec = guard.optimize_openai(raw_msgs)
+
     results = {
         "traces": trace_rows,
         "mcp_fleet": {
@@ -139,9 +155,17 @@ def run_all_benchmarks(*, write_markdown: bool = True) -> dict:
             "eager_tokens_per_turn": fleet.total_schema_tokens,
             "deferred_tokens_per_turn": fleet.fleet_deferred_plan.post_deferral_tokens_per_turn if fleet.fleet_deferred_plan else fleet.total_schema_tokens,
             "deferred_savings_pct": fleet.fleet_deferred_plan.savings_pct if fleet.fleet_deferred_plan else 0.0,
+            "mcp_proxy_tokens_per_turn": proxy_meta_tokens,
+            "mcp_proxy_reduction_pct": proxy_reduction_pct,
             "intra_collisions": sum(len(s.collisions) for s in fleet.servers),
             "cross_server_collisions": len(fleet.cross_server_collisions),
             "elapsed_ms": mcp_ms,
+        },
+        "runtime_guard": {
+            "scenario": "20-turn billing trace @ 98% cache hit, 2 remaining turns",
+            "decision": guard_dec.decision,
+            "prefix_preserved_pct": guard_dec.prefix_preserved_pct,
+            "latency_ms": guard_dec.latency_ms,
         },
     }
 
@@ -165,18 +189,26 @@ def run_all_benchmarks(*, write_markdown: bool = True) -> dict:
             )
 
         mf = results["mcp_fleet"]
+        rg = results["runtime_guard"]
         md_lines.extend(
             [
                 "",
-                "## 2. Multi-Server MCP Fleet Schema Tax & Deferred Loading Benchmark",
+                "## 2. Multi-Server MCP Fleet Schema Tax, Deferred Loading & Live `mcp-proxy` Benchmark",
                 "",
                 "| Metric | Value |",
                 "| --- | --- |",
                 f"| Audited Fleet | {mf['servers']} MCP servers / {mf['tools']} tools |",
                 f"| Eager Schema Tax | {mf['eager_tokens_per_turn']:,} tokens/turn ({mf['eager_tokens_per_turn'] * 20:,} tokens / 20 turns) |",
                 f"| Post-Deferral Tax (`defer_loading`) | {mf['deferred_tokens_per_turn']:,} tokens/turn (**-{mf['deferred_savings_pct']:.1f}%**) |",
+                f"| Wrapped via `context-mri mcp-proxy` (2 Meta-Tools) | **{mf['mcp_proxy_tokens_per_turn']:,} tokens/turn (-{mf['mcp_proxy_reduction_pct']:.1f}%)** |",
                 f"| Collisions Detected | {mf['intra_collisions']} intra-server + {mf['cross_server_collisions']} cross-server |",
                 f"| Audit Latency | {mf['elapsed_ms']} ms |",
+                "",
+                "## 3. Runtime `ContextGuard` Middleware Auto-Routing Benchmark",
+                "",
+                "| Scenario | Decision | KV Prefix Preserved | Overhead |",
+                "| --- | --- | ---: | ---: |",
+                f"| {rg['scenario']} | `{rg['decision']}` | {rg['prefix_preserved_pct']:.1f}% | {rg['latency_ms']} ms |",
                 "",
             ]
         )

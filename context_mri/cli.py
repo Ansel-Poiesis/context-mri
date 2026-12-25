@@ -1,4 +1,4 @@
-"""Typer CLI entrypoint for ContextMRI v2.0 (`scan`, `surgery`, `replay`, `discover`, `audit-mcp`, `demo`, `mcp`)."""
+"""Typer CLI entrypoint for ContextMRI v2.5 (`scan`, `surgery`, `replay`, `discover`, `watch`, `audit-mcp`, `mcp-proxy`, `demo`, `mcp`)."""
 
 from __future__ import annotations
 
@@ -24,16 +24,18 @@ from .mcp_auditor import (
     evaluate_mcp_ci_gate,
     export_deferred_manifest,
 )
+from .mcp_proxy import DownstreamServerSpec, load_proxy_specs_from_config, serve_proxy_stdio
 from .mcp_reporter import write_mcp_html_report
 from .mcp_server import serve_stdio
 from .redactor import redact_messages, redact_report, redact_text
 from .replay import run_ab_replay
 from .reporter import export_report_json, render_terminal_report, write_html_report
 from .surgeon import ALL_SURGERY_ACTIONS, apply_surgery, export_messages_json
+from .watcher import run_watch_loop
 
 app = typer.Typer(
     name="context-mri",
-    help="ContextMRI v2.0: Agent Context MRI, KV Cache Economics, Safe Surgery & MCP Schema Auditor.",
+    help="ContextMRI v2.5: Agent Context MRI, KV Cache Economics, Runtime Guard, Deferred MCP Proxy & Live Watch.",
     add_completion=False,
     no_args_is_help=True,
 )
@@ -382,6 +384,59 @@ def cmd_demo(
     console.print(f"  OpenAI Messages     : {msg_path}")
     console.print(f"  Anthropic Payload   : {anth_path}")
     console.print(f"  A/B Replay Proof    : {ab_path} ({ab.verdict} | cache={ab.cache_verdict})")
+
+
+@app.command("watch")
+def cmd_watch(
+    trace_path: Optional[Path] = typer.Argument(None, help="Active trace JSON/JSONL file to watch (or pass --latest)."),
+    latest: bool = typer.Option(False, "--latest", help="Auto-attach to the newest local Codex CLI / Claude Code session."),
+    interval: float = typer.Option(2.0, "--interval", "-i", help="Polling interval in seconds."),
+    once: bool = typer.Option(False, "--once", help="Print a single live diagnostic snapshot and exit."),
+    json_stream: bool = typer.Option(False, "--json", help="Emit newline-delimited JSON snapshots instead of Rich TUI."),
+    model: Optional[str] = typer.Option(None, "--model", "-m", help="Override pricing model name."),
+) -> None:
+    """Zero-proxy live watcher for active Codex CLI / Claude Code / OpenAI sessions."""
+    if trace_path is None and not latest:
+        raise typer.BadParameter("Provide TRACE_PATH or pass --latest to auto-attach to your newest local session.")
+    try:
+        run_watch_loop(
+            trace_path=trace_path,
+            latest=latest,
+            interval=interval,
+            once=once,
+            json_stream=json_stream,
+            model_override=model,
+        )
+    except FileNotFoundError as exc:
+        raise typer.BadParameter(str(exc)) from exc
+
+
+@app.command("mcp-proxy")
+def cmd_mcp_proxy(
+    config: Optional[Path] = typer.Option(None, "--config", exists=True, help="JSON config (`mcpServers`) to multiplex multiple downstream stdio MCP servers."),
+    cwd: Optional[Path] = typer.Option(None, "--cwd", help="Working directory for the wrapped downstream MCP command."),
+    eager_tools: Optional[str] = typer.Option(None, "--eager-tools", help="Comma-separated downstream tool names to keep directly exposed alongside the 2 meta-tools."),
+    max_output_tokens: int = typer.Option(2500, "--max-output-tokens", help="Head+salient+tail token cap on oversized downstream tool outputs."),
+    model: str = typer.Option("claude-sonnet-4-5", "--model", "-m", help="Tokenizer/pricing model hint."),
+    command: Optional[list[str]] = typer.Argument(None, help="Downstream stdio MCP server command (placed after --)."),
+) -> None:
+    """Wrap 1..N bloated stdio MCP servers behind 2 compact deferred-loading meta-tools (~280 tok/turn) + output capping."""
+    specs: list[DownstreamServerSpec] = []
+    if config is not None:
+        specs.extend(load_proxy_specs_from_config(config))
+    elif command:
+        specs.append(DownstreamServerSpec(name="wrapped", command=list(command), cwd=str(cwd) if cwd else None))
+    else:
+        raise typer.BadParameter("Provide either --config PATH or a downstream stdio MCP command after --.")
+    if not specs:
+        raise typer.BadParameter("No valid downstream stdio MCP servers found in config.")
+    eager_list = [x.strip() for x in eager_tools.split(",") if x.strip()] if eager_tools else None
+    serve_proxy_stdio(
+        specs,
+        eager_tools=eager_list,
+        max_output_tokens=max_output_tokens,
+        model_name=model,
+    )
 
 
 @app.command("mcp")

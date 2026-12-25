@@ -1,6 +1,6 @@
-# ContextMRI v2.0
+# ContextMRI v2.5
 
-**Offline LLM Agent Context MRI, KV Prompt Cache Economics, Cache-Safe Surgery & MCP Schema Tax Auditor.**
+**Offline LLM Agent Context MRI, KV Prompt Cache Economics, Drop-In `ContextGuard` Runtime SDK, Deferred-Loading `mcp-proxy` Gateway & Zero-Proxy Live Watcher.**
 
 [中文文档 (README.zh-CN.md)](README.zh-CN.md) | [Architecture](docs/ARCHITECTURE.md) | [Reproducible Benchmarks](docs/BENCHMARKS.md) | [Prior Art & Research](docs/RESEARCH_AND_BENCHMARKS.md)
 
@@ -13,8 +13,11 @@ Long-horizon AI coding and ops agents (Claude Code, Codex CLI, LangGraph, multi-
 1. **Before turn 1 even starts — MCP Schema Token Tax**: Connecting 6–8 MCP servers injects **40,000–80,000+ tokens/turn** of verbose tool JSON schemas and semantically colliding descriptions before the user types a single word.
 2. **Mid-session — Context Rot vs. The KV Cache Trap**: Naive context pruning deletes early tool outputs or rewrites `messages[0]`, boasting "45% fewer tokens" while silently **busting a 95%+ warm KV prompt cache** and triggering a `1.25x` cache-write rebuild penalty that loses money unless the session continues past its **break-even horizon**.
 
-**ContextMRI v2.0** is a pure-Python, zero-proxy, zero-CDN diagnostic & surgical toolkit that gives engineers ground-truth visibility across both fronts:
+**ContextMRI v2.5** is a pure-Python, zero-proxy, zero-CDN diagnostic, runtime-guard, and MCP-gateway toolkit across the entire agent lifecycle:
 
+- **Deferred-Loading & Output-Capping MCP Gateway (`context-mri mcp-proxy`)**: Wrap 1..N bloated `stdio` MCP servers behind **2 ultra-compact meta-tools (~220–280 tokens/turn total, 100/100 health)** — `mcp_search_tools` (BM25/TF-IDF on-demand discovery) + `mcp_call_tool` (live passthrough with head+salient+tail output capping so unbounded `list_*` tools never blow up your window). Slashes real schema tax by **92%–99%** without waiting for IDE or vendor support.
+- **Drop-In Production Runtime Middleware (`ContextGuard`)**: Wrap any `openai.OpenAI` or `anthropic.Anthropic` client (`wrap_openai_client` / `wrap_anthropic_client`). Automatically closes dangling `tool_call`s pre-flight, detects `CACHE_TRAP` under warm KV hit rates, downgrades to zero-bust `cache_safe` anchoring automatically, and executes full surgical pruning only when cached ROI turns positive or window utilization hits emergency thresholds.
+- **Zero-Proxy Live Session Watcher (`context-mri watch --latest`)**: Tails active Codex CLI / Claude Code JSONL transcripts via lightweight `(mtime, size)` polling — live health score, token burn velocity, KV cache hit rate, dangling call alerts, and hold-vs-compact guidance with zero MITM SSL intrusion.
 - **KV Prompt Cache Economics & `--cache-safe` Surgery**: Reads real `cached_input_tokens` / `cache_read_input_tokens` telemetry from Codex CLI & Claude Code logs, computes exact **prefix preservation %**, **cache rebuild penalty**, and **break-even turns**, warns when mid-session edits create a **`CACHE_TRAP`**, and provides a **zero-prefix-bust `--cache-safe` recency anchor** plus provider-native Anthropic `context_management` configs.
 - **First-Class MCP Fleet Auditor (`audit-mcp`)**: Auto-discovers local cached schemas & MCP configs (`--discover`), probes live `stdio` and Streamable HTTP/SSE MCP servers (`--http-url`), detects cross-server semantic tool collisions (name + TF-IDF description + parameter overlap), generates ready-to-use `deferred_manifest.json` (`defer_loading` plans), renders a dedicated **interactive single-file HTML MCP report**, and enforces **CI exit-code gates** (with a reusable GitHub Action in `action.yml`).
 - **Real Coding Agent Trace Fidelity**: Parses real Codex CLI (`token_usage_record`, `additional_tools`, `exec`/`Bash` shell read-intent classification, `agent_message`), Claude Code (streaming `message.id` deduplication + `message.usage`), OpenAI Chat/Responses, and LangGraph checkpoints. Automatically detects and closes **dangling `tool_call`s** from interrupted sessions so exported payloads never throw HTTP 400.
@@ -68,8 +71,30 @@ context-mri audit-mcp --http-url http://127.0.0.1:8080/mcp --html .runtime/http_
 # 6. Share-safe PII/secret redaction + CI health gate on a trace
 context-mri scan examples/dangling_codex_session.jsonl --redact --html .runtime/safe_mri.html --fail-below 70
 
-# 7. Run ContextMRI as a compact read-only stdio MCP server (501 tok/turn, 100/100 health)
+# 7. Wrap ANY bloated stdio MCP server behind 2 deferred-loading meta-tools + output cap!
+context-mri mcp-proxy --max-output-tokens 2500 -- python -m my_bloated_mcp_server
+
+# 8. Zero-proxy live watcher on your active Codex CLI / Claude Code session
+context-mri watch --latest --interval 2.0
+
+# 9. Run ContextMRI as a compact read-only stdio MCP server (501 tok/turn, 100/100 health)
 context-mri mcp
+```
+
+### Drop-In Python Runtime Middleware (`ContextGuard`)
+
+```python
+from openai import OpenAI
+from context_mri import wrap_openai_client
+
+client = wrap_openai_client(
+    OpenAI(),
+    model="gpt-5",
+    policy="auto",                # Auto-avoids CACHE_TRAP via cache_safe recency anchor
+    emergency_utilization_pct=70, # Forces full surgical pruning only past emergency threshold
+)
+resp = client.chat.completions.create(model="gpt-5", messages=agent_messages)
+print(client.guard.stats())
 ```
 
 ---
@@ -94,7 +119,7 @@ Prevent bloated tool descriptions or unbounded list tools from merging into `mai
 ## Development & Verification
 
 ```bash
-# Run full unit & integration test suite (31 tests)
+# Run full unit & integration test suite (34 tests)
 python -B -X utf8 -m unittest discover -s tests -v
 
 # Regenerate reproducible benchmark report (docs/BENCHMARKS.md)

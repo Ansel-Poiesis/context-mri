@@ -54,3 +54,8 @@ flowchart LR
 ### 5. 非循环验证与瘦身交互 HTML（`replay.py` & `reporter.py`）
 - `replay.py` 同时校验 OpenAI / Anthropic / Responses 三协议硬不变量，并为在线模型重放提供结构化正负断言（`must_include_all` / `must_include_any` / `must_not_include`），杜绝关键词命中式假阳性。
 - `reporter.py` 复用不变块缓存 Token、对超 35k 大轨迹启用轻量化客户端重建导出，将 156k 真实 Codex 会话的单文件 HTML 体积压缩超过 50%。
+
+### 6. v2.5 运行时扩展层（`mcp_proxy.py`、`guard.py`、`watcher.py`）
+- **`DeferredMCPProxy`（`mcp_proxy.py`）**：零依赖 `stdio` JSON-RPC 2.0 代理网关，启动时索引 1..N 个下游 MCP 的全量 Schema，对外仅暴露 `mcp_search_tools`（BM25/TF-IDF + 前缀加权）与 `mcp_call_tool`（透明转发 + `trim_verbose_text` 超大回执限流护盾），将 35–70 工具的 Schema 税压缩 92%–99%。
+- **`ContextGuard`（`guard.py`）**：生产级嵌入式 Python 中间件（`wrap_openai_client` / `wrap_anthropic_client`），发请求前毫秒级执行诊断与 KV 缓存回本裁决，高缓存命中下自动避开 `CACHE_TRAP` 降级为 `CACHE_SAFE_ANCHOR`，并始终闭合悬挂 `tool_call`。
+- **`watcher.py`（`context-mri watch`）**：基于 `(mtime_ns, size)` 轻量轮询的零代理实时监听面板，支持 `--latest` 自动跟随活跃 Codex/Claude 会话与 `--json` 流式输出。

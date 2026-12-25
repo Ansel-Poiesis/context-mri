@@ -1,8 +1,16 @@
-"""ContextMRI v2.0: Agent Context MRI, KV Prompt Cache Economics, Safe Surgery & MCP Schema Auditor."""
+"""ContextMRI v2.5: Agent Context MRI, KV Prompt Cache Economics, Runtime Guard, Deferred MCP Proxy & Live Watch."""
 
 from .analyzer import analyze_blocks, analyze_trace
 from .cache_economics import compute_cache_economics
 from .discover import DiscoveredSession, discover_local_sessions
+from .guard import (
+    ContextGuard,
+    GuardDecision,
+    GuardedAnthropicClient,
+    GuardedOpenAIClient,
+    wrap_anthropic_client,
+    wrap_openai_client,
+)
 from .mcp_auditor import (
     MCPAuditReport,
     MCPCIGateResult,
@@ -15,7 +23,9 @@ from .mcp_auditor import (
     evaluate_mcp_ci_gate,
     export_deferred_manifest,
 )
+from .mcp_proxy import DeferredMCPProxy, DownstreamServerSpec, serve_proxy_stdio
 from .mcp_reporter import render_mcp_html_report, write_mcp_html_report
+from .watcher import WatchSnapshot, evaluate_watch_snapshot, run_watch_loop
 from .models import (
     AttentionSlot,
     CacheEconomics,
@@ -44,7 +54,13 @@ __all__ = [
     "AttentionSlot",
     "CacheEconomics",
     "ContextBlock",
+    "ContextGuard",
+    "DeferredMCPProxy",
     "DiscoveredSession",
+    "DownstreamServerSpec",
+    "GuardDecision",
+    "GuardedAnthropicClient",
+    "GuardedOpenAIClient",
     "MCPAuditReport",
     "MCPCIGateResult",
     "MCPFleetAuditReport",
@@ -54,6 +70,7 @@ __all__ = [
     "SurgeryAction",
     "SurgeryResult",
     "UsageTelemetry",
+    "WatchSnapshot",
     "analyze_blocks",
     "analyze_trace",
     "apply_surgery",
@@ -72,11 +89,16 @@ __all__ = [
     "estimate_cost_usd",
     "estimate_tokens",
     "evaluate_mcp_ci_gate",
+    "evaluate_watch_snapshot",
     "export_deferred_manifest",
     "export_messages_json",
     "get_model_spec",
     "render_mcp_html_report",
+    "run_watch_loop",
+    "serve_proxy_stdio",
+    "wrap_anthropic_client",
+    "wrap_openai_client",
     "write_mcp_html_report",
 ]
 
-__version__ = "2.0.0"
+__version__ = "2.5.0"

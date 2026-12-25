@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "context-mri"
-version = "2.0.0"
-description = "Offline LLM Agent Context MRI, KV Prompt Cache Economics, Cache-Safe Surgery, and MCP Schema Tax Auditor."
+version = "2.5.0"
+description = "Offline LLM Agent Context MRI, KV Prompt Cache Economics, Runtime ContextGuard SDK, Deferred MCP Proxy, and Live Session Watcher."
 readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.10"

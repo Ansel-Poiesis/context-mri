@@ -579,12 +579,18 @@ def apply_surgery(
     density_after = post_report.effective_signal_density
     density_gain_pp = round((density_after - density_before) * 100.0, 2)
 
-    cleaned_messages, repaired_dangling = blocks_to_openai_messages(
+    cleaned_messages, stubbed_dangling = blocks_to_openai_messages(
         post_report.blocks,
         repair_dangling_calls=True,
     )
-    if repaired_dangling > 0:
-        action_notes.append(f"自动闭合 {repaired_dangling} 个悬挂未配对 tool_call，消除重放 HTTP 400 风险。")
+    excised_dangling = sum(
+        1
+        for i in excised_indices
+        if 0 <= i < len(blocks) and blocks[i].tool_call_id in set(report.dangling_tool_call_ids)
+    )
+    repaired_dangling = stubbed_dangling + excised_dangling
+    if stubbed_dangling > 0:
+        action_notes.append(f"自动闭合 {stubbed_dangling} 个悬挂未配对 tool_call，消除重放 HTTP 400 风险。")
 
     cache_econ = compute_cache_economics(
         report,
