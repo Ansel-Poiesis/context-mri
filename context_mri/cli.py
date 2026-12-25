@@ -42,6 +42,9 @@ app = typer.Typer(
 
 
 def _default_demo_trace() -> Path:
+    packaged = Path(__file__).resolve().parent / "data" / "bloated_agent_session.jsonl"
+    if packaged.is_file():
+        return packaged
     return Path(__file__).resolve().parent.parent / "examples" / "bloated_agent_session.jsonl"
 
 

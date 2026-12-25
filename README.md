@@ -119,7 +119,7 @@ Prevent bloated tool descriptions or unbounded list tools from merging into `mai
 ## Development & Verification
 
 ```bash
-# Run full unit & integration test suite (34 tests)
+# Run full unit & integration test suite (36 tests)
 python -B -X utf8 -m unittest discover -s tests -v
 
 # Regenerate reproducible benchmark report (docs/BENCHMARKS.md)

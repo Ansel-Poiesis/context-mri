@@ -53,22 +53,20 @@ def _build_synthetic_mcp_fleet() -> tuple[list, list]:
             ("explain_query", "Run EXPLAIN ANALYZE on a SQL statement.", {"sql": {"type": "string"}}),
         ],
         "observability-mcp": [
-            (
-                f"fetch_{metric}_metrics",
-                f"Query production {metric} telemetry and alert thresholds with tag filters, rollup interval, and region breakdown.",
-                {
-                    "service": {"type": "string", "description": "Microservice identifier in production cluster."},
-                    "env": {"type": "string", "description": "Deployment environment name."},
-                    "window": {"type": "string", "description": "Lookback time window string such as 15m, 1h, 24h."},
-                    "percentiles": {"type": "array", "items": {"type": "number"}, "description": "Quantiles to compute."},
-                },
-            )
-            for metric in (
-                "cpu_utilization", "heap_memory", "p99_latency", "http_5xx_errors",
-                "kafka_lag", "db_conn_pool", "redis_evictions", "disk_iops",
-                "grpc_retries", "gc_pause_ms", "thread_starvation", "dns_lookup",
-                "tls_handshake", "queue_depth",
-            )
+            ("inspect_cpu_throttling", "Read Kubernetes container CFS CPU throttling ratios for one pod.", {"pod_name": {"type": "string"}, "namespace": {"type": "string"}, "limit": {"type": "integer"}}),
+            ("profile_heap_allocations", "Capture Go/Python live heap allocation flamegraph top frames.", {"process_pid": {"type": "integer"}, "sample_seconds": {"type": "integer"}}),
+            ("measure_p99_latency", "Compute HTTP endpoint p99 tail latency histogram over a time slice.", {"route_path": {"type": "string"}, "window": {"type": "string"}}),
+            ("count_http_5xx", "Aggregate gateway 502/503/504 upstream error bursts by edge region.", {"edge_pop": {"type": "string"}, "since_iso": {"type": "string"}}),
+            ("check_kafka_consumer_lag", "Inspect consumer group partition offset lag on Kafka broker clusters.", {"consumer_group": {"type": "string"}, "topic": {"type": "string"}}),
+            ("audit_db_conn_pool", "Report active, idle, and waiting PostgreSQL PgBouncer pool connections.", {"pool_id": {"type": "string"}}),
+            ("track_redis_evictions", "Inspect Redis LRU key eviction rate and memory fragmentation ratio.", {"redis_shard": {"type": "string"}}),
+            ("sample_disk_iops", "Fetch NVMe block device read/write IOPS and await queue milliseconds.", {"node_host": {"type": "string"}, "device": {"type": "string"}}),
+            ("trace_grpc_retries", "List gRPC unary RPC deadline exceeded and retry amplification counts.", {"grpc_service": {"type": "string"}}),
+            ("analyze_gc_pauses", "Summarize JVM/CLR stop-the-world garbage collection pause durations.", {"jvm_instance": {"type": "string"}}),
+            ("detect_thread_deadlocks", "Inspect blocked mutex owners and thread starvation stacks.", {"worker_id": {"type": "string"}}),
+            ("probe_dns_resolution", "Measure CoreDNS recursive lookup failure rate and NXDOMAIN spikes.", {"zone_name": {"type": "string"}}),
+            ("verify_tls_expiry", "Check X.509 certificate remaining validity days on ingress listeners.", {"hostname": {"type": "string"}}),
+            ("monitor_celery_queue", "Check pending task backlog depth and worker heartbeats per queue.", {"queue_name": {"type": "string"}}),
         ],
     }
     reports = []
@@ -171,7 +169,7 @@ def run_all_benchmarks(*, write_markdown: bool = True) -> dict:
 
     if write_markdown:
         md_lines = [
-            "# ContextMRI v2.0 Reproducible Benchmark Results",
+            "# ContextMRI v2.5 Reproducible Benchmark Results",
             "",
             "> Generated deterministically by `python -B -X utf8 benchmarks/run_benchmarks.py` (zero external API keys, zero synthetic live-LLM claims).",
             "",

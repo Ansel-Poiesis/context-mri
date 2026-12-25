@@ -51,7 +51,7 @@ python -B -X utf8 -m context_mri mcp-proxy --max-output-tokens 2500 -- python -m
 # 8. 零代理实时监听当前活跃的 Codex CLI / Claude Code 会话
 python -B -X utf8 -m context_mri watch --latest --interval 2.0
 
-# 9. 运行全量自动化单测（34 项）与可复现基准
+# 9. 运行全量自动化单测（36 项）与可复现基准
 python -B -X utf8 -m unittest discover -s tests -v
 python -B -X utf8 benchmarks/run_benchmarks.py
 ```

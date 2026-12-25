@@ -48,3 +48,6 @@ context-mri = "context_mri.cli:app"
 
 [tool.setuptools.packages.find]
 include = ["context_mri*"]
+
+[tool.setuptools.package-data]
+"context_mri.data" = ["*.jsonl"]

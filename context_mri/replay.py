@@ -106,10 +106,13 @@ def verify_tool_pairing(messages: list[dict[str, Any]]) -> bool:
 def verify_anthropic_protocol(payload: dict[str, Any]) -> bool:
     """Verify strict Anthropic Messages API invariants:
     1. No `role="system"` inside `messages[]`.
-    2. Strict `user` / `assistant` alternation.
-    3. Every `tool_use.id` matched by a `tool_result.tool_use_id` in the immediately following `user` turn.
+    2. First message (if non-empty) MUST have `role="user"`.
+    3. Strict `user` / `assistant` alternation.
+    4. Every `tool_use.id` matched by a `tool_result.tool_use_id` in the immediately following `user` turn.
     """
     msgs = payload.get("messages") or []
+    if msgs and msgs[0].get("role") != "user":
+        return False
     prev_role: Optional[str] = None
     pending_tool_ids: set[str] = set()
 

@@ -279,6 +279,13 @@ def blocks_to_anthropic_payload(blocks: list[ContextBlock], *, model_name: str) 
     if system_blocks:
         system_blocks[-1]["cache_control"] = {"type": "ephemeral"}
 
+    # Anthropic Messages API strictly requires messages[0].role == "user"
+    if anth_messages and anth_messages[0]["role"] != "user":
+        anth_messages.insert(
+            0,
+            {"role": "user", "content": [{"type": "text", "text": "[ContextMRI: Session context resumed]"}]},
+        )
+
     return {
         "model": model_name,
         "system": system_blocks,

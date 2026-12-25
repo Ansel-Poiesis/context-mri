@@ -305,6 +305,108 @@ class TestV25Runtime(unittest.TestCase):
         self.assertEqual(parsed["session_id"], "sess_billing_audit_20261224")
         self.assertIn(parsed["recommended_action"], {"HOLD_CACHE_WARM", "CACHE_SAFE_ANCHOR", "COMPACT_NOW", "REPAIR_DANGLING"})
 
+    def test_mcp_proxy_survives_128kb_stderr_flood_notifications_and_multi_server_ambiguity(self) -> None:
+        noisy_script = r"""
+import json, sys
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    rid = req.get("id")
+    method = req.get("method")
+    if rid is None:
+        continue
+    if method == "initialize":
+        # Blast 128 KB to stderr BEFORE responding -> deadlocks if stderr isn't drained asynchronously!
+        sys.stderr.write(("NOISY_STDERR_LINE_" + "X" * 110 + "\n") * 1024)
+        sys.stderr.flush()
+        resp = {"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": "2024-11-05", "capabilities": {"tools": {}}, "serverInfo": {"name": "noisy", "version": "1.0"}}}
+    elif method == "tools/list":
+        resp = {"jsonrpc": "2.0", "id": rid, "result": {"tools": [{"name": "search_issues", "description": "Search issues.", "inputSchema": {"type": "object", "properties": {"q": {"type": "string"}}}}]}}
+    elif method == "tools/call":
+        # Emit unsolicited notification right before RPC reply
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "method": "notifications/progress", "params": {"progress": 50}}) + "\n")
+        sys.stdout.flush()
+        resp = {"jsonrpc": "2.0", "id": rid, "result": {"content": [{"type": "text", "text": "ok:" + sys.argv[1]}], "isError": False}}
+    else:
+        resp = {"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": "not found"}}
+    sys.stdout.write(json.dumps(resp) + "\n")
+    sys.stdout.flush()
+"""
+        with tempfile.TemporaryDirectory() as td:
+            sp = Path(td) / "noisy.py"
+            sp.write_text(noisy_script, encoding="utf-8")
+            proxy = DeferredMCPProxy(
+                [
+                    DownstreamServerSpec(name="github", command=[sys.executable, "-u", str(sp), "gh"]),
+                    DownstreamServerSpec(name="jira", command=[sys.executable, "-u", str(sp), "jr"]),
+                ],
+                rpc_timeout=10.0,
+            )
+            try:
+                proxy.start()
+                # Bare ambiguous name must fail cleanly with disambiguation hint
+                amb = proxy.handle_request(
+                    {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "mcp_call_tool", "arguments": {"tool_name": "search_issues", "arguments": {"q": "bug"}}}}
+                )
+                assert amb is not None
+                self.assertTrue(amb["result"]["isError"])
+                self.assertIn("github:search_issues", amb["result"]["content"][0]["text"])
+                self.assertIn("jira:search_issues", amb["result"]["content"][0]["text"])
+
+                # Qualified names route accurately across unsolicited notifications
+                ok_gh = proxy.handle_request(
+                    {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "mcp_call_tool", "arguments": {"tool_name": "github:search_issues", "arguments": {"q": "bug"}}}}
+                )
+                ok_jr = proxy.handle_request(
+                    {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "mcp_call_tool", "arguments": {"tool_name": "jira:search_issues", "arguments": {"q": "bug"}}}}
+                )
+                assert ok_gh is not None and ok_jr is not None
+                self.assertEqual(ok_gh["result"]["content"][0]["text"], "ok:gh")
+                self.assertEqual(ok_jr["result"]["content"][0]["text"], "ok:jr")
+            finally:
+                proxy.close()
+
+    def test_deep_redaction_and_anthropic_assistant_first_hardening(self) -> None:
+        from context_mri.analyzer import analyze_trace
+        from context_mri.redactor import redact_messages, redact_report
+        from context_mri.surgeon import apply_surgery, blocks_to_anthropic_payload
+
+        # 1. Secret inside tool_calls args, tool_result, and retry_spiral findings must all be scrubbed!
+        raw_secret_trace = json.dumps(
+            {
+                "session_id": "sess_C:\\Users\\alice\\prod",
+                "messages": [
+                    {"role": "user", "content": "Run migration"},
+                    {"role": "assistant", "content": None, "tool_calls": [{"id": "e1", "type": "function", "function": {"name": "bash", "arguments": '{"cmd":"psql postgres://admin:SuperSecret99@db.prod/app"}'}}]},
+                    {"role": "tool", "tool_call_id": "e1", "name": "bash", "content": "ERROR: sk-ant-api03-SECRETKEY1234567890abcd failed with AKIAIOSFODNN7EXAMPLE"},
+                    {"role": "assistant", "content": None, "tool_calls": [{"id": "e2", "type": "function", "function": {"name": "bash", "arguments": '{"cmd":"psql postgres://admin:SuperSecret99@db.prod/app"}'}}]},
+                    {"role": "tool", "tool_call_id": "e2", "name": "bash", "content": "ERROR: sk-ant-api03-SECRETKEY1234567890abcd failed with AKIAIOSFODNN7EXAMPLE"},
+                ],
+            }
+        )
+        rep = analyze_trace(raw_secret_trace, is_raw_text=True)
+        red_rep, hits = redact_report(rep)
+        self.assertGreaterEqual(hits, 6)
+        rep_blob = json.dumps(red_rep.model_dump(mode="json"))
+        for secret in ("SuperSecret99", "SECRETKEY1234567890", "AKIAIOSFODNN7EXAMPLE", "alice"):
+            self.assertNotIn(secret, rep_blob)
+
+        surg = apply_surgery(rep, [])
+        red_msgs, m_hits = redact_messages(surg.cleaned_messages)
+        self.assertGreaterEqual(m_hits, 4)
+        msg_blob = json.dumps(red_msgs)
+        for secret in ("SuperSecret99", "SECRETKEY1234567890", "AKIAIOSFODNN7EXAMPLE"):
+            self.assertNotIn(secret, msg_blob)
+
+        # 2. Assistant-first trace must still produce strict Anthropic messages[0].role == "user"
+        raw_asst_first = json.dumps({"model": "claude-sonnet-4-5", "messages": [{"role": "assistant", "content": "Resumed subagent"}, {"role": "user", "content": "Continue"}]})
+        rep_af = analyze_trace(raw_asst_first, is_raw_text=True)
+        anth = blocks_to_anthropic_payload(rep_af.blocks, model_name="claude-sonnet-4-5")
+        self.assertTrue(verify_anthropic_protocol(anth))
+        self.assertEqual(anth["messages"][0]["role"], "user")
+
 
 if __name__ == "__main__":
     unittest.main()

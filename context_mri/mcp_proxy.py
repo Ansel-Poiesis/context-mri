@@ -1,20 +1,23 @@
 """Zero-dependency Deferred-Loading & Output-Capping stdio MCP Proxy (`context-mri mcp-proxy`).
 
-Wraps one or more bloated downstream stdio MCP servers (e.g. 25-70+ tools burning 10k-40k tokens/turn)
-behind 2 ultra-compact meta-tools (~280 tokens/turn total, 100/100 schema health):
-  1. `mcp_search_tools(query, top_k=5)` — hybrid BM25/TF-IDF + prefix search returning on-demand tool schemas.
-  2. `mcp_call_tool(tool_name, arguments)` — transparent live passthrough to the downstream MCP server with
-     automatic head+salient+tail output capping (`max_output_tokens`) so unbounded list tools never blow context.
+Hardened for real production stdio MCP servers:
+- Dedicated daemon `stderr` ring-buffer drain thread (eliminates Windows 4KB / Linux 64KB pipe deadlocks).
+- Dedicated daemon `stdout` reader thread + per-request response queues with configurable RPC timeout
+  (tolerates unsolicited server notifications and never hangs on stalled child processes).
+- Multi-server ambiguous bare tool name guard (forces explicit `server:tool` disambiguation).
+- Automatic head+salient+tail output capping (`max_output_tokens`) on oversized downstream tool replies.
 """
 
 from __future__ import annotations
 
 import json
 import math
+import queue
 import re
 import subprocess
 import sys
-from collections import Counter
+import threading
+from collections import Counter, deque
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional, Sequence, TextIO
@@ -87,20 +90,68 @@ class IndexedTool:
 
 
 class DownstreamStdioClient:
-    """Persistent line-delimited JSON-RPC 2.0 stdio client for a downstream MCP server."""
+    """Deadlock-free, timeout-guarded JSON-RPC 2.0 stdio client for a downstream MCP server."""
 
-    def __init__(self, spec: DownstreamServerSpec, *, startup_timeout: float = 15.0) -> None:
+    def __init__(self, spec: DownstreamServerSpec, *, rpc_timeout: float = 30.0) -> None:
         self.spec = spec
-        self.startup_timeout = startup_timeout
+        self.rpc_timeout = max(1.0, float(rpc_timeout))
         self._proc: Optional[subprocess.Popen[str]] = None
         self._next_id = 1
+        self._lock = threading.Lock()
+        self._pending: dict[int, queue.Queue[dict[str, Any]]] = {}
+        self._stderr_ring: deque[str] = deque(maxlen=200)
+        self._notifications: deque[dict[str, Any]] = deque(maxlen=100)
+        self._closed = threading.Event()
+        self._stdout_thread: Optional[threading.Thread] = None
+        self._stderr_thread: Optional[threading.Thread] = None
         self.server_info: dict[str, Any] = {}
+
+    def _drain_stderr(self, pipe: TextIO) -> None:
+        try:
+            for line in pipe:
+                self._stderr_ring.append(line.rstrip("\r\n"))
+        except Exception:
+            pass
+
+    def _read_stdout(self, pipe: TextIO) -> None:
+        try:
+            for line in pipe:
+                stripped = line.strip()
+                if not stripped.startswith("{"):
+                    continue
+                try:
+                    msg = json.loads(stripped)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(msg, dict):
+                    continue
+                msg_id = msg.get("id")
+                if msg_id is None:
+                    # Unsolicited notification (progress/log) - record without blocking RPC
+                    self._notifications.append(msg)
+                    continue
+                with self._lock:
+                    q = self._pending.get(int(msg_id)) if isinstance(msg_id, int) else None
+                if q is not None:
+                    q.put(msg)
+        except Exception:
+            pass
+        finally:
+            self._closed.set()
+            # Unblock any waiting RPC callers immediately with EOF sentinel
+            with self._lock:
+                for q in self._pending.values():
+                    q.put({"_eof": True})
+
+    def stderr_tail(self, max_chars: int = 400) -> str:
+        return "\n".join(self._stderr_ring)[-max_chars:]
 
     def start(self) -> list[dict[str, Any]]:
         cmd = list(self.spec.command)
         if cmd and cmd[0].lower() in {"python", "python3"}:
             cmd[0] = sys.executable
 
+        self._closed.clear()
         self._proc = subprocess.Popen(
             cmd,
             cwd=self.spec.cwd,
@@ -109,15 +160,28 @@ class DownstreamStdioClient:
             stderr=subprocess.PIPE,
             text=True,
             encoding="utf-8",
+            errors="replace",
             bufsize=1,
         )
-        init_res = self._rpc("initialize", {
-            "protocolVersion": PROTOCOL_VERSION,
-            "capabilities": {},
-            "clientInfo": {"name": PROXY_SERVER_NAME, "version": PROXY_SERVER_VERSION},
-        })
+        assert self._proc.stdout is not None and self._proc.stderr is not None
+        self._stderr_thread = threading.Thread(
+            target=self._drain_stderr, args=(self._proc.stderr,), daemon=True, name=f"mcp-stderr-{self.spec.name}"
+        )
+        self._stdout_thread = threading.Thread(
+            target=self._read_stdout, args=(self._proc.stdout,), daemon=True, name=f"mcp-stdout-{self.spec.name}"
+        )
+        self._stderr_thread.start()
+        self._stdout_thread.start()
+
+        init_res = self._rpc(
+            "initialize",
+            {
+                "protocolVersion": PROTOCOL_VERSION,
+                "capabilities": {},
+                "clientInfo": {"name": PROXY_SERVER_NAME, "version": PROXY_SERVER_VERSION},
+            },
+        )
         self.server_info = (init_res.get("result") or {}).get("serverInfo") or {}
-        # Send initialized notification (no response expected)
         self._send_raw({"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}})
         list_res = self._rpc("tools/list", {})
         tools = (list_res.get("result") or {}).get("tools") or []
@@ -133,50 +197,58 @@ class DownstreamStdioClient:
         self._proc.stdin.flush()
 
     def _rpc(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
-        if not self._proc or not self._proc.stdin or not self._proc.stdout:
+        if not self._proc or not self._proc.stdin:
             raise RuntimeError(f"Downstream MCP server '{self.spec.name}' is not running.")
-        req_id = self._next_id
-        self._next_id += 1
-        self._send_raw({"jsonrpc": "2.0", "id": req_id, "method": method, "params": params})
 
-        while True:
-            line = self._proc.stdout.readline()
-            if not line:
-                stderr_txt = self._proc.stderr.read() if self._proc.stderr else ""
-                raise RuntimeError(
-                    f"Downstream MCP server '{self.spec.name}' closed stdout during {method}. stderr={stderr_txt.strip()[:300]}"
-                )
-            stripped = line.strip()
-            if not stripped.startswith("{"):
-                continue
+        resp_q: queue.Queue[dict[str, Any]] = queue.Queue(maxsize=1)
+        with self._lock:
+            req_id = self._next_id
+            self._next_id += 1
+            self._pending[req_id] = resp_q
+
+        try:
+            self._send_raw({"jsonrpc": "2.0", "id": req_id, "method": method, "params": params})
             try:
-                msg = json.loads(stripped)
-            except json.JSONDecodeError:
-                continue
-            if msg.get("id") == req_id:
-                return msg
+                msg = resp_q.get(timeout=self.rpc_timeout)
+            except queue.Empty as exc:
+                raise TimeoutError(
+                    f"Downstream MCP server '{self.spec.name}' timed out after {self.rpc_timeout}s on {method}. "
+                    f"stderr={self.stderr_tail()}"
+                ) from exc
+            if msg.get("_eof"):
+                raise RuntimeError(
+                    f"Downstream MCP server '{self.spec.name}' closed stdout during {method}. stderr={self.stderr_tail()}"
+                )
+            return msg
+        finally:
+            with self._lock:
+                self._pending.pop(req_id, None)
 
     def close(self) -> None:
         if self._proc is None:
             return
+        proc = self._proc
+        self._proc = None
         try:
-            if self._proc.stdin:
-                self._proc.stdin.close()
-            self._proc.wait(timeout=3.0)
+            if proc.stdin:
+                proc.stdin.close()
+            proc.wait(timeout=3.0)
         except Exception:
             try:
-                self._proc.kill()
-                self._proc.wait(timeout=2.0)
+                proc.kill()
+                proc.wait(timeout=2.0)
             except Exception:
                 pass
         finally:
-            for stream in (self._proc.stdout, self._proc.stderr):
+            for th in (self._stdout_thread, self._stderr_thread):
+                if th is not None and th.is_alive():
+                    th.join(timeout=1.0)
+            for stream in (proc.stdout, proc.stderr):
                 if stream is not None:
                     try:
                         stream.close()
                     except Exception:
                         pass
-            self._proc = None
 
 
 class DeferredMCPProxy:
@@ -188,16 +260,19 @@ class DeferredMCPProxy:
         *,
         eager_tools: Optional[Sequence[str]] = None,
         max_output_tokens: int = 2500,
+        rpc_timeout: float = 30.0,
         model_name: str = "claude-sonnet-4-5",
     ) -> None:
         self.specs = list(downstream_specs)
         self.eager_allowlist = {t.strip() for t in (eager_tools or []) if t.strip()}
         self.max_output_tokens = max(200, int(max_output_tokens))
+        self.rpc_timeout = rpc_timeout
         self.model_name = model_name
 
         self._clients: dict[str, DownstreamStdioClient] = {}
         self._index: list[IndexedTool] = []
         self._by_name: dict[str, IndexedTool] = {}
+        self._bare_collisions: dict[str, list[str]] = {}
         self._df: Counter[str] = Counter()
         self._started = False
         self.downstream_total_schema_tokens = 0
@@ -207,18 +282,17 @@ class DeferredMCPProxy:
         if self._started:
             return
         multi = len(self.specs) > 1
-        seen_names: set[str] = set()
+        raw_to_qualified: dict[str, list[str]] = {}
 
         for spec in self.specs:
-            client = DownstreamStdioClient(spec)
+            client = DownstreamStdioClient(spec, rpc_timeout=self.rpc_timeout)
             tools = client.start()
             srv_name = spec.name or str(client.server_info.get("name") or "downstream")
             self._clients[srv_name] = client
 
             for t in tools:
                 raw_name = str(t.get("name") or "unnamed")
-                qname = f"{srv_name}:{raw_name}" if (multi or raw_name in seen_names) else raw_name
-                seen_names.add(raw_name)
+                qname = f"{srv_name}:{raw_name}" if multi else raw_name
 
                 tok = estimate_tokens(t, model=self.model_name)
                 self.downstream_total_schema_tokens += tok
@@ -240,8 +314,14 @@ class DeferredMCPProxy:
                 )
                 self._index.append(entry)
                 self._by_name[qname] = entry
-                if raw_name not in self._by_name:
-                    self._by_name[raw_name] = entry
+                raw_to_qualified.setdefault(raw_name, []).append(qname)
+
+        # Register unambiguous bare aliases; flag colliding bare names explicitly
+        for raw_name, qlist in raw_to_qualified.items():
+            if len(qlist) == 1:
+                self._by_name[raw_name] = self._by_name[qlist[0]]
+            else:
+                self._bare_collisions[raw_name] = sorted(qlist)
 
         self.exposed_schema_tokens = sum(estimate_tokens(t, model=self.model_name) for t in self.exposed_tools())
         self._started = True
@@ -280,7 +360,6 @@ class DeferredMCPProxy:
                     idf = math.log(1.0 + (n_docs - df + 0.5) / (df + 0.5))
                     k1, b = 1.4, 0.75
                     score += idf * ((tf * (k1 + 1.0)) / (tf + k1 * (1.0 - b + b * dl / max(1.0, avg_dl))))
-            # Boost exact/substring name match
             if q_low and q_low in entry.raw_name.lower():
                 score += 4.0
             elif any(qt in entry.raw_name.lower() for qt in q_terms):
@@ -316,8 +395,9 @@ class DeferredMCPProxy:
                 txt = item["text"]
                 toks = estimate_tokens(txt, model=self.model_name)
                 if toks > self.max_output_tokens:
-                    trimmed, _ = trim_verbose_text(txt, model_name=self.model_name, head_lines=10, tail_lines=8, max_salient_middle=6)
-                    # Hard char guard if still above cap (e.g., giant single-line JSON)
+                    trimmed, _ = trim_verbose_text(
+                        txt, model_name=self.model_name, head_lines=10, tail_lines=8, max_salient_middle=6
+                    )
                     new_toks = estimate_tokens(trimmed, model=self.model_name)
                     if new_toks > self.max_output_tokens:
                         keep_chars = max(800, int(self.max_output_tokens * 2.4))
@@ -336,6 +416,9 @@ class DeferredMCPProxy:
         return {**rpc_resp, "result": {**result, "content": new_content}}
 
     def invoke_downstream(self, tool_name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        if tool_name in self._bare_collisions:
+            opts = ", ".join(self._bare_collisions[tool_name])
+            raise ValueError(f"Ambiguous tool name {tool_name!r} across multiple servers. Specify one of: {opts}")
         entry = self._by_name.get(tool_name)
         if entry is None:
             raise ValueError(
@@ -412,8 +495,7 @@ class DeferredMCPProxy:
                         return {"jsonrpc": "2.0", "id": req_id, "error": down["error"]}
                     return {"jsonrpc": "2.0", "id": req_id, "result": down.get("result", {})}
 
-                # Direct passthrough for whitelisted eager tools
-                if name in self._by_name:
+                if name in self._by_name or name in self._bare_collisions:
                     down = self.invoke_downstream(name, args if isinstance(args, dict) else {})
                     if "error" in down:
                         return {"jsonrpc": "2.0", "id": req_id, "error": down["error"]}
@@ -463,6 +545,7 @@ def serve_proxy_stdio(
     *,
     eager_tools: Optional[Sequence[str]] = None,
     max_output_tokens: int = 2500,
+    rpc_timeout: float = 30.0,
     model_name: str = "claude-sonnet-4-5",
     stdin: Optional[TextIO] = None,
     stdout: Optional[TextIO] = None,
@@ -474,6 +557,7 @@ def serve_proxy_stdio(
         downstream_specs,
         eager_tools=eager_tools,
         max_output_tokens=max_output_tokens,
+        rpc_timeout=rpc_timeout,
         model_name=model_name,
     )
     try:

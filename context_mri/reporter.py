@@ -1113,6 +1113,9 @@ function toAnthropicExport(openaiMsgs) {{
     }}
   }}
   if (system.length) system[system.length - 1].cache_control = {{ type: "ephemeral" }};
+  if (messages.length && messages[0].role !== "user") {{
+    messages.unshift({{ role: "user", content: [{{ type: "text", text: "[ContextMRI: Session context resumed]" }}] }});
+  }}
   return {{ schema: "context-mri/sanitized-messages/v2-anthropic", model: state.model, system, messages }};
 }}
 
