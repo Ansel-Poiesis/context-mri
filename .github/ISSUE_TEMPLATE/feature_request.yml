@@ -1,0 +1,23 @@
+name: Feature Request
+description: Propose a new trace adapter, pathology rule, MCP proxy capability, or cockpit improvement.
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem statement
+      description: What context-engineering or MCP bottleneck are you trying to solve?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: Describe the CLI flag, Python API, or UI behavior you'd like to see.
+    validations:
+      required: true
+  - type: textarea
+    id: sample
+    attributes:
+      label: Sample trace or MCP schema (optional)
+      description: If requesting a new adapter or detector, paste a minimal anonymized sample.

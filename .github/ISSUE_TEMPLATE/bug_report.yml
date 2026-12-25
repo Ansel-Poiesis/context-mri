@@ -1,0 +1,39 @@
+name: Bug Report
+description: Report a parsing bug, protocol mismatch, proxy hang, or UI issue in ContextMRI.
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Clear description of the bug and expected behavior.
+    validations:
+      required: true
+  - type: dropdown
+    id: component
+    attributes:
+      label: Affected component
+      options:
+        - Trace Adapter (OpenAI / Codex / Anthropic / Claude / Gemini / LangGraph / OTel)
+        - Analyzer / Surgery / KV Cache Economics
+        - MCP Auditor / CI Gate / SARIF
+        - Deferred MCP Proxy (mcp-proxy)
+        - Runtime SDK (ContextGuard)
+        - Local Web Cockpit (serve)
+        - CLI / Packaging
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Minimal reproduction (redacted)
+      description: Command run and a minimal redacted trace/schema snippet (please run with `--redact` or strip real secrets first).
+    validations:
+      required: true
+  - type: input
+    id: env
+    attributes:
+      label: Python version & OS
+      placeholder: "e.g. Python 3.12, Windows 11 / Ubuntu 24.04 / macOS 15"
+    validations:
+      required: true
