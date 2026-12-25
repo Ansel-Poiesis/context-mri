@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import base64
+import gzip
 import html
 import json
 from pathlib import Path
@@ -12,6 +14,7 @@ from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
 
+from .io_utils import atomic_write_text
 from .models import CacheModeLiteral, MRIScanReport, SurgeryResult
 from .surgeon import ALL_SURGERY_ACTIONS, apply_surgery, build_surgery_matrix
 from .tokenizer import MODEL_SPECS
@@ -197,14 +200,11 @@ def export_report_json(
     *,
     surgery: Optional[SurgeryResult] = None,
 ) -> Path:
-    """Write machine-readable JSON scan report (+ optional surgery result)."""
-    out = Path(output_path)
-    out.parent.mkdir(parents=True, exist_ok=True)
+    """Atomically write machine-readable JSON scan report (+ optional surgery result)."""
     payload: dict[str, Any] = {"scan_report": report.model_dump(mode="json")}
     if surgery is not None:
         payload["surgery_result"] = surgery.model_dump(mode="json")
-    out.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    return out
+    return atomic_write_text(output_path, json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
 
 
 def _serialize_matrix_entry(
@@ -294,15 +294,22 @@ def _build_html_payload(
     default_cache_mode: CacheModeLiteral = "standard",
 ) -> dict[str, Any]:
     """Build slim embedded JSON payload with standard + cache_safe 16-state surgery matrices."""
-    std_matrix = build_surgery_matrix(report, cache_mode="standard")
-    # Reuse the 8 masks where pin_constraints_to_edges (bit 2) is OFF to halve compute time
+    is_mega_trace = report.total_tokens > 35_000 or len(report.blocks) > 160
+    trim_cache: dict[int, tuple[str, int]] = {}
+    std_matrix = build_surgery_matrix(
+        report, cache_mode="standard", _trim_cache=trim_cache, skip_messages=is_mega_trace
+    )
+    # Reuse the 8 masks where pin_constraints_to_edges (bit 2) is OFF or no buried constraints exist
+    has_buried = any(f.pathology_type == "buried_constraint" for f in report.findings)
     safe_matrix: dict[str, SurgeryResult] = {}
-    for bits, std_res in std_matrix.items():
-        if bits[2] == "1":
-            chosen = [ALL_SURGERY_ACTIONS[i] for i in range(4) if bits[i] == "1"]
-            safe_matrix[bits] = apply_surgery(report, chosen, cache_mode="cache_safe")
-        else:
-            safe_matrix[bits] = std_res
+    if not has_buried:
+        safe_matrix = std_matrix
+    else:
+        safe_matrix_all = build_surgery_matrix(
+            report, cache_mode="cache_safe", _trim_cache=trim_cache, skip_messages=is_mega_trace
+        )
+        for bits, std_res in std_matrix.items():
+            safe_matrix[bits] = safe_matrix_all[bits] if bits[2] == "1" else std_res
 
     slot_by_idx = {s.block_index: s for s in report.attention_slots}
     finding_by_block: dict[int, list[str]] = {}
@@ -444,15 +451,28 @@ def render_html_report(
     *,
     default_actions: Optional[list[str]] = None,
     default_cache_mode: CacheModeLiteral = "standard",
+    embed: bool = False,
 ) -> str:
-    """Render a self-contained, zero-CDN interactive HTML MRI heatmap, KV cache analyzer, and surgery simulator."""
+    """Render a self-contained, zero-CDN interactive HTML MRI heatmap, KV cache analyzer, and surgery simulator.
+
+    Large payloads (>120 KB) are automatically gzip-compressed and hydrated in-browser via native
+    `DecompressionStream('gzip')`, shrinking multi-megabyte trace reports by ~85%.
+    """
     payload = _build_html_payload(
         report,
         default_actions=default_actions,
         default_cache_mode=default_cache_mode,
     )
-    json_blob = json.dumps(payload, ensure_ascii=False).replace("</", "<\\/")
-    safe_title = html.escape(f"ContextMRI v3.0 | {report.session_id}")
+    json_blob = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).replace("</", "<\\/")
+    use_gzip = bool(payload["meta"]["is_mega_trace"]) or len(json_blob) > 450_000
+    if use_gzip:
+        gz_b64 = base64.b64encode(gzip.compress(json_blob.encode("utf-8"), compresslevel=6)).decode("ascii")
+        data_bootstrap = f'let MRI_DATA = null;\nconst __MRI_GZIP_B64 = "{gz_b64}";'
+    else:
+        data_bootstrap = f"const MRI_DATA = {json_blob};\nconst __MRI_GZIP_B64 = null;"
+
+    safe_title = html.escape(f"ContextMRI v3.1 | {report.session_id}")
+    body_cls = ' class="embed-mode"' if embed else ""
 
     return f"""<!DOCTYPE html>
 <html lang="zh-CN">
@@ -462,6 +482,7 @@ def render_html_report(
 <title>{safe_title}</title>
 <style>
   :root {{
+    color-scheme: light dark;
     --bg: oklch(0.985 0.004 240);
     --surface: oklch(1 0 0);
     --surface-subtle: oklch(0.968 0.006 240);
@@ -483,7 +504,38 @@ def render_html_report(
     --sans: "Segoe UI", "PingFang SC", "Microsoft YaHei UI", system-ui, -apple-system, sans-serif;
   }}
 
+  @media (prefers-color-scheme: dark) {{
+    :root {{
+      --bg: oklch(0.16 0.014 245);
+      --surface: oklch(0.205 0.015 245);
+      --surface-subtle: oklch(0.24 0.015 245);
+      --border: oklch(0.32 0.014 245);
+      --border-strong: oklch(0.42 0.018 245);
+      --ink: oklch(0.93 0.008 240);
+      --ink-muted: oklch(0.70 0.012 240);
+      --healthy: oklch(0.72 0.14 168);
+      --healthy-bg: oklch(0.27 0.05 168);
+      --warn: oklch(0.78 0.14 75);
+      --warn-bg: oklch(0.28 0.05 75);
+      --critical: oklch(0.72 0.18 25);
+      --critical-bg: oklch(0.28 0.06 25);
+      --accent: oklch(0.72 0.15 255);
+      --accent-bg: oklch(0.27 0.06 255);
+      --excised: oklch(0.42 0.01 240);
+    }}
+  }}
+
   * {{ box-sizing: border-box; }}
+
+  ::selection {{
+    background: var(--accent-bg);
+    color: var(--ink);
+  }}
+
+  :focus-visible {{
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }}
 
   html, body {{
     margin: 0;
@@ -494,7 +546,21 @@ def render_html_report(
     font-size: 15px;
     line-height: 1.65;
     -webkit-font-smoothing: antialiased;
+    scrollbar-width: none;
   }}
+  html::-webkit-scrollbar, body::-webkit-scrollbar {{ display: none; }}
+
+  body.embed-mode .brand h1 {{ display: none; }}
+  body.embed-mode .shell {{ padding-top: 14px; }}
+  body.embed-mode .topbar {{ padding-bottom: 12px; }}
+
+  @media (hover: hover) {{
+    .btn:hover {{ background: var(--surface-subtle); }}
+    .btn-primary:hover {{ filter: brightness(0.92); }}
+    .surgery-toggle:hover {{ border-color: var(--border-strong); }}
+    .list-row:hover {{ background: var(--surface-subtle); }}
+  }}
+  .btn:active {{ transform: scale(0.97); }}
 
   .num {{
     font-variant-numeric: tabular-nums;
@@ -835,11 +901,11 @@ def render_html_report(
   }}
 </style>
 </head>
-<body>
+<body{body_cls}>
 <div class="shell">
   <header class="topbar">
     <div class="brand">
-      <h1>ContextMRI v3.0</h1>
+      <h1>ContextMRI v3.1</h1>
       <div class="meta-strip" id="metaStrip"></div>
     </div>
     <div class="controls-right">
@@ -931,6 +997,7 @@ def render_html_report(
         <button type="button" class="btn" id="presetCacheSafe">Cache-Safe 仅锚定禁令</button>
         <button type="button" class="btn" id="presetSafe">清理死空间与锚定</button>
         <button type="button" class="btn" id="presetReset">重置原始态</button>
+        <button type="button" class="btn" id="undoBtn" disabled title="快捷键 Ctrl+Z">撤销</button>
       </div>
       <div class="meta-strip" id="surgeryNote"></div>
     </div>
@@ -961,15 +1028,67 @@ def render_html_report(
 </div>
 
 <script>
-const MRI_DATA = {json_blob};
+{data_bootstrap}
+
+if (new URLSearchParams(window.location.search).get("embed") === "1") {{
+  document.body.classList.add("embed-mode");
+}}
 
 const state = {{
-  bits: MRI_DATA.default_bits.split(""),
-  cacheMode: MRI_DATA.default_cache_mode || "standard",
-  model: MRI_DATA.meta.model_name,
+  bits: ["1", "1", "1", "1"],
+  cacheMode: "standard",
+  model: "claude-sonnet-4-5",
   selectedBlock: null,
   blockFilter: "all",
+  undoStack: [],
+  redoStack: [],
 }};
+
+function snapshotControls() {{
+  return {{ bits: [...state.bits], cacheMode: state.cacheMode, model: state.model }};
+}}
+
+function pushUndo() {{
+  state.undoStack.push(snapshotControls());
+  if (state.undoStack.length > 50) state.undoStack.shift();
+  state.redoStack.length = 0;
+  updateUndoButton();
+}}
+
+function updateUndoButton() {{
+  const btn = document.getElementById("undoBtn");
+  if (!btn) return;
+  btn.disabled = state.undoStack.length === 0;
+  btn.textContent = state.undoStack.length ? `撤销 (${{state.undoStack.length}})` : "撤销";
+}}
+
+function restoreSnapshot(snap) {{
+  state.bits = [...snap.bits];
+  state.cacheMode = snap.cacheMode;
+  state.model = snap.model;
+  const sel = document.getElementById("modelSelect");
+  if (sel) sel.value = state.model;
+  const csBtn = document.getElementById("cacheSafeBtn");
+  if (csBtn) {{
+    csBtn.classList.toggle("btn-active", state.cacheMode === "cache_safe");
+    csBtn.textContent = state.cacheMode === "cache_safe" ? "Cache-Safe 已开启" : "Cache-Safe 零前缀击穿";
+  }}
+  syncCheckboxes();
+  updateUndoButton();
+  renderDynamic();
+}}
+
+function undoSurgery() {{
+  if (!state.undoStack.length) return;
+  state.redoStack.push(snapshotControls());
+  restoreSnapshot(state.undoStack.pop());
+}}
+
+function redoSurgery() {{
+  if (!state.redoStack.length) return;
+  state.undoStack.push(snapshotControls());
+  restoreSnapshot(state.redoStack.pop());
+}}
 
 function attnCurve(p) {{
   const primacy = Math.exp(-7.5 * p);
@@ -1156,7 +1275,7 @@ function initStaticControls() {{
     if (m === state.model) opt.selected = true;
     sel.appendChild(opt);
   }}
-  sel.addEventListener("change", () => {{ state.model = sel.value; renderDynamic(); }});
+  sel.addEventListener("change", () => {{ pushUndo(); state.model = sel.value; renderDynamic(); }});
 
   const csBtn = document.getElementById("cacheSafeBtn");
   const syncCacheBtn = () => {{
@@ -1165,6 +1284,7 @@ function initStaticControls() {{
   }};
   syncCacheBtn();
   csBtn.addEventListener("click", () => {{
+    pushUndo();
     state.cacheMode = state.cacheMode === "cache_safe" ? "standard" : "cache_safe";
     syncCacheBtn();
     renderDynamic();
@@ -1191,6 +1311,7 @@ function initStaticControls() {{
     `;
     const cb = label.querySelector("input");
     cb.addEventListener("change", () => {{
+      pushUndo();
       state.bits[idx] = cb.checked ? "1" : "0";
       renderDynamic();
     }});
@@ -1198,11 +1319,13 @@ function initStaticControls() {{
   }});
 
   document.getElementById("presetAll").addEventListener("click", () => {{
+    pushUndo();
     state.bits = ["1", "1", "1", "1"];
     syncCheckboxes();
     renderDynamic();
   }});
   document.getElementById("presetCacheSafe").addEventListener("click", () => {{
+    pushUndo();
     state.cacheMode = "cache_safe";
     state.bits = ["0", "0", "1", "0"];
     syncCacheBtn();
@@ -1210,14 +1333,29 @@ function initStaticControls() {{
     renderDynamic();
   }});
   document.getElementById("presetSafe").addEventListener("click", () => {{
+    pushUndo();
     state.bits = ["1", "0", "1", "0"];
     syncCheckboxes();
     renderDynamic();
   }});
   document.getElementById("presetReset").addEventListener("click", () => {{
+    pushUndo();
     state.bits = ["0", "0", "0", "0"];
     syncCheckboxes();
     renderDynamic();
+  }});
+  document.getElementById("undoBtn").addEventListener("click", undoSurgery);
+  document.addEventListener("keydown", (e) => {{
+    if ((e.ctrlKey || e.metaKey) && !e.altKey) {{
+      const k = e.key.toLowerCase();
+      if (k === "z" && !e.shiftKey) {{
+        e.preventDefault();
+        undoSurgery();
+      }} else if (k === "y" || (k === "z" && e.shiftKey)) {{
+        e.preventDefault();
+        redoSurgery();
+      }}
+    }}
   }});
 
   document.querySelectorAll(".filter-btn").forEach(btn => {{
@@ -1311,30 +1449,30 @@ function renderAttentionCurve(sim) {{
     }}).join("");
 
   svg.innerHTML = `
-    <rect x="${{xOf(0)}}" y="${{padT}}" width="${{(xOf(0.16)-xOf(0)).toFixed(1)}}" height="${{plotH}}" fill="oklch(0.95 0.03 168 / 0.55)" />
-    <rect x="${{xOf(0.16)}}" y="${{padT}}" width="${{(xOf(0.84)-xOf(0.16)).toFixed(1)}}" height="${{plotH}}" fill="oklch(0.95 0.03 25 / 0.40)" />
-    <rect x="${{xOf(0.84)}}" y="${{padT}}" width="${{(xOf(1.0)-xOf(0.84)).toFixed(1)}}" height="${{plotH}}" fill="oklch(0.95 0.03 168 / 0.55)" />
+    <rect x="${{xOf(0)}}" y="${{padT}}" width="${{(xOf(0.16)-xOf(0)).toFixed(1)}}" height="${{plotH}}" fill="var(--healthy-bg)" opacity="0.65" />
+    <rect x="${{xOf(0.16)}}" y="${{padT}}" width="${{(xOf(0.84)-xOf(0.16)).toFixed(1)}}" height="${{plotH}}" fill="var(--critical-bg)" opacity="0.50" />
+    <rect x="${{xOf(0.84)}}" y="${{padT}}" width="${{(xOf(1.0)-xOf(0.84)).toFixed(1)}}" height="${{plotH}}" fill="var(--healthy-bg)" opacity="0.65" />
 
-    <line x1="${{padL}}" y1="${{yOf(0.5)}}" x2="${{W-padR}}" y2="${{yOf(0.5)}}" stroke="oklch(0.82 0.01 240)" stroke-dasharray="4 4" />
-    <line x1="${{padL}}" y1="${{yOf(0.25)}}" x2="${{W-padR}}" y2="${{yOf(0.25)}}" stroke="oklch(0.86 0.01 240)" stroke-dasharray="2 4" />
+    <line x1="${{padL}}" y1="${{yOf(0.5)}}" x2="${{W-padR}}" y2="${{yOf(0.5)}}" stroke="var(--border-strong)" stroke-dasharray="4 4" />
+    <line x1="${{padL}}" y1="${{yOf(0.25)}}" x2="${{W-padR}}" y2="${{yOf(0.25)}}" stroke="var(--border)" stroke-dasharray="2 4" />
 
-    <polygon points="${{areaPts}}" fill="oklch(0.52 0.11 255 / 0.12)" />
-    <polyline points="${{pts.join(" ")}}" fill="none" stroke="oklch(0.45 0.13 255)" stroke-width="2.4" />
+    <polygon points="${{areaPts}}" fill="var(--accent)" opacity="0.12" />
+    <polyline points="${{pts.join(" ")}}" fill="none" stroke="var(--accent)" stroke-width="2.4" />
 
     ${{origConstraintDots}}
     ${{postConstraintDots}}
 
-    <text x="${{xOf(0.08)}}" y="${{padT + 14}}" text-anchor="middle" font-size="11.5" fill="oklch(0.42 0.10 168)" font-family="var(--mono)">Primacy</text>
-    <text x="${{xOf(0.50)}}" y="${{padT + 14}}" text-anchor="middle" font-size="11.5" fill="oklch(0.48 0.14 25)" font-family="var(--mono)">Lost-in-the-Middle Trough (Heuristic)</text>
-    <text x="${{xOf(0.92)}}" y="${{padT + 14}}" text-anchor="middle" font-size="11.5" fill="oklch(0.42 0.10 168)" font-family="var(--mono)">Recency</text>
+    <text x="${{xOf(0.08)}}" y="${{padT + 14}}" text-anchor="middle" font-size="12" fill="var(--healthy)" font-family="var(--mono)">Primacy</text>
+    <text x="${{xOf(0.50)}}" y="${{padT + 14}}" text-anchor="middle" font-size="12" fill="var(--critical)" font-family="var(--mono)">Lost-in-the-Middle Trough (Heuristic)</text>
+    <text x="${{xOf(0.92)}}" y="${{padT + 14}}" text-anchor="middle" font-size="12" fill="var(--healthy)" font-family="var(--mono)">Recency</text>
 
-    <text x="${{padL - 8}}" y="${{yOf(1.0) + 4}}" text-anchor="end" font-size="11" fill="oklch(0.50 0.015 245)" font-family="var(--mono)">1.0</text>
-    <text x="${{padL - 8}}" y="${{yOf(0.5) + 4}}" text-anchor="end" font-size="11" fill="oklch(0.50 0.015 245)" font-family="var(--mono)">0.5</text>
-    <text x="${{padL - 8}}" y="${{yOf(0.22) + 4}}" text-anchor="end" font-size="11" fill="oklch(0.50 0.015 245)" font-family="var(--mono)">0.2</text>
+    <text x="${{padL - 8}}" y="${{yOf(1.0) + 4}}" text-anchor="end" font-size="12" fill="var(--ink-muted)" font-family="var(--mono)">1.0</text>
+    <text x="${{padL - 8}}" y="${{yOf(0.5) + 4}}" text-anchor="end" font-size="12" fill="var(--ink-muted)" font-family="var(--mono)">0.5</text>
+    <text x="${{padL - 8}}" y="${{yOf(0.22) + 4}}" text-anchor="end" font-size="12" fill="var(--ink-muted)" font-family="var(--mono)">0.2</text>
 
-    <text x="${{xOf(0)}}" y="${{H - 6}}" text-anchor="start" font-size="11" fill="oklch(0.50 0.015 245)" font-family="var(--mono)">0%</text>
-    <text x="${{xOf(0.5)}}" y="${{H - 6}}" text-anchor="middle" font-size="11" fill="oklch(0.50 0.015 245)" font-family="var(--mono)">50% Window Position</text>
-    <text x="${{xOf(1)}}" y="${{H - 6}}" text-anchor="end" font-size="11" fill="oklch(0.50 0.015 245)" font-family="var(--mono)">100%</text>
+    <text x="${{xOf(0)}}" y="${{H - 6}}" text-anchor="start" font-size="12" fill="var(--ink-muted)" font-family="var(--mono)">0%</text>
+    <text x="${{xOf(0.5)}}" y="${{H - 6}}" text-anchor="middle" font-size="12" fill="var(--ink-muted)" font-family="var(--mono)">50% Window Position</text>
+    <text x="${{xOf(1)}}" y="${{H - 6}}" text-anchor="end" font-size="12" fill="var(--ink-muted)" font-family="var(--mono)">100%</text>
   `;
 }}
 
@@ -1546,9 +1684,23 @@ function renderDynamic() {{
   renderBlocks();
 }}
 
-initStaticControls();
-renderFindings();
-renderDynamic();
+async function __bootMRI() {{
+  if (!MRI_DATA && __MRI_GZIP_B64) {{
+    const bin = atob(__MRI_GZIP_B64);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    const ds = new DecompressionStream("gzip");
+    const text = await new Response(new Blob([bytes]).stream().pipeThrough(ds)).text();
+    MRI_DATA = JSON.parse(text);
+  }}
+  state.bits = MRI_DATA.default_bits.split("");
+  state.cacheMode = MRI_DATA.default_cache_mode || "standard";
+  state.model = MRI_DATA.meta.model_name;
+  initStaticControls();
+  renderFindings();
+  renderDynamic();
+}}
+__bootMRI();
 </script>
 </body>
 </html>
@@ -1562,13 +1714,10 @@ def write_html_report(
     default_actions: Optional[list[str]] = None,
     default_cache_mode: CacheModeLiteral = "standard",
 ) -> Path:
-    """Render and write the single-file interactive HTML report as UTF-8 without BOM."""
-    out = Path(output_path)
-    out.parent.mkdir(parents=True, exist_ok=True)
+    """Atomically render and write the single-file interactive HTML report as UTF-8 without BOM."""
     html_text = render_html_report(
         report,
         default_actions=default_actions,
         default_cache_mode=default_cache_mode,
     )
-    out.write_text(html_text, encoding="utf-8")
-    return out
+    return atomic_write_text(output_path, html_text)

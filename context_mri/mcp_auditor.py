@@ -14,6 +14,7 @@ from typing import Any, Optional, Sequence
 
 from pydantic import BaseModel, Field
 
+from .io_utils import atomic_write_text
 from .tokenizer import estimate_cost_usd, estimate_tokens, get_model_spec
 
 try:
@@ -927,5 +928,4 @@ def export_deferred_manifest(
             "eager_tools": plan.eager_tools if plan else [],
             "deferred_tools": plan.deferred_tools if plan else [],
         }
-    out.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    return out
+    return atomic_write_text(output_path, json.dumps(payload, ensure_ascii=False, indent=2) + "\n")

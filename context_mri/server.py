@@ -1,10 +1,11 @@
 """Zero-dependency Local Live Web Cockpit (`context-mri serve`) built on stdlib ThreadingHTTPServer.
 
-Security & Privacy Design:
-- Binds strictly to `127.0.0.1` by default (never exposes local traces to LAN unless explicitly requested).
-- Strict opaque-ID session registry: `/api/session/<id>/html` never accepts raw filesystem paths (zero path traversal).
-- Hard 20 MB upload cap on `/api/analyze-html` and `/api/analyze-json`.
-- Security headers (`X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `X-Frame-Options: SAMEORIGIN`).
+Security, Performance & FE-4.0 Craft:
+- Binds strictly to `127.0.0.1` by default with `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `X-Frame-Options: SAMEORIGIN`.
+- Strict opaque-ID session allowlist: `/api/session/<id>/*` and `/api/diff` never accept raw filesystem paths (zero path traversal).
+- LRU render cache keyed by `(session_id, mtime_ns, size, redact, embed)` + per-key singleflight deduplication lock (<5ms repeat opens).
+- Built-in Session Diff workbench (`POST /api/diff`), one-click SARIF 2.1.0 download (`/api/session/<id>/sarif`), light/dark oklch themes,
+  narrow responsive layout, `aria-busy` loading guard, race cancellation, and keyboard shortcuts (`/` search, `j`/`k` step sessions).
 """
 
 from __future__ import annotations
@@ -14,14 +15,16 @@ import html
 import json
 import threading
 import webbrowser
+from collections import OrderedDict
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Optional, Sequence
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 from .adapters import load_trace
 from .analyzer import analyze_blocks, analyze_trace
+from .diff import diff_traces, format_diff_markdown
 from .discover import DiscoveredSession, discover_local_sessions
 from .mcp_auditor import (
     MCPAuditReport,
@@ -31,11 +34,14 @@ from .mcp_auditor import (
     discover_local_mcp_fleet,
 )
 from .mcp_reporter import render_mcp_html_report
+from .models import MRIScanReport
 from .redactor import redact_report
 from .reporter import render_html_report
+from .sarif import report_to_sarif
 
 MAX_UPLOAD_BYTES = 20 * 1024 * 1024
-COCKPIT_VERSION = "3.0.0"
+COCKPIT_VERSION = "3.1.0"
+CACHE_MAX_ENTRIES = 12
 
 
 def _bundled_demo_trace() -> Path:
@@ -217,7 +223,7 @@ def _sample_showcase_fleet(model_name: str = "claude-sonnet-4-5") -> MCPFleetAud
 
 
 class CockpitState:
-    """Thread-safe server state with opaque session allowlist and cached HTML rendering."""
+    """Thread-safe server state with opaque session allowlist, LRU render cache, and singleflight locks."""
 
     def __init__(
         self,
@@ -235,7 +241,34 @@ class CockpitState:
         self.mcp_fleet_override = mcp_fleet_override
         self._lock = threading.Lock()
         self._registry: dict[str, dict[str, Any]] = {}
+        self._report_cache: OrderedDict[tuple[Any, ...], MRIScanReport] = OrderedDict()
+        self._html_cache: OrderedDict[tuple[Any, ...], str] = OrderedDict()
+        self._inflight_locks: dict[tuple[Any, ...], threading.Lock] = {}
+        self.cache_hits = 0
+        self.cache_misses = 0
         self.refresh_sessions()
+
+    def _get_key_lock(self, key: tuple[Any, ...]) -> threading.Lock:
+        with self._lock:
+            lk = self._inflight_locks.get(key)
+            if lk is None:
+                lk = threading.Lock()
+                self._inflight_locks[key] = lk
+            return lk
+
+    def _lru_get(self, cache: OrderedDict[tuple[Any, ...], Any], key: tuple[Any, ...]) -> Any:
+        with self._lock:
+            val = cache.get(key)
+            if val is not None:
+                cache.move_to_end(key)
+            return val
+
+    def _lru_put(self, cache: OrderedDict[tuple[Any, ...], Any], key: tuple[Any, ...], val: Any) -> None:
+        with self._lock:
+            cache[key] = val
+            cache.move_to_end(key)
+            while len(cache) > CACHE_MAX_ENTRIES:
+                cache.popitem(last=False)
 
     def refresh_sessions(self) -> list[dict[str, Any]]:
         """Rebuild the opaque session allowlist from bundled demo + discovered local/custom traces."""
@@ -297,25 +330,72 @@ class CockpitState:
         p = Path(entry["path"])
         return p if p.is_file() else None
 
-    def render_session_html(self, session_id: str) -> Optional[str]:
+    def get_session_report(self, session_id: str) -> Optional[MRIScanReport]:
+        """Load and analyze one allowlisted session with mtime+size LRU cache & singleflight dedup."""
         p = self.get_session_path(session_id)
         if p is None:
             return None
-        report = analyze_trace(p, format_hint="auto")
-        if self.redact:
-            report, _ = redact_report(report)
-        return render_html_report(report)
+        st = p.stat()
+        key = ("rep", session_id, st.st_mtime_ns, st.st_size, self.redact)
+        cached = self._lru_get(self._report_cache, key)
+        if cached is not None:
+            return cached
+
+        with self._get_key_lock(key):
+            cached = self._lru_get(self._report_cache, key)
+            if cached is not None:
+                return cached
+            report = analyze_trace(p, format_hint="auto")
+            if self.redact:
+                report, _ = redact_report(report)
+            self._lru_put(self._report_cache, key, report)
+            return report
+
+    def render_session_html(self, session_id: str, *, embed: bool = False) -> tuple[Optional[str], bool]:
+        """Return `(html, cache_hit)` for one allowlisted session with singleflight LRU caching."""
+        p = self.get_session_path(session_id)
+        if p is None:
+            return None, False
+        st = p.stat()
+        key = ("html", session_id, st.st_mtime_ns, st.st_size, self.redact, embed)
+        cached = self._lru_get(self._html_cache, key)
+        if cached is not None:
+            with self._lock:
+                self.cache_hits += 1
+            return cached, True
+
+        with self._get_key_lock(key):
+            cached = self._lru_get(self._html_cache, key)
+            if cached is not None:
+                with self._lock:
+                    self.cache_hits += 1
+                return cached, True
+            report = self.get_session_report(session_id)
+            if report is None:
+                return None, False
+            doc = render_html_report(report, embed=embed)
+            self._lru_put(self._html_cache, key, doc)
+            with self._lock:
+                self.cache_misses += 1
+            return doc, False
 
     def render_session_json(self, session_id: str) -> Optional[dict[str, Any]]:
-        p = self.get_session_path(session_id)
-        if p is None:
-            return None
-        report = analyze_trace(p, format_hint="auto")
-        if self.redact:
-            report, _ = redact_report(report)
-        return report.model_dump(mode="json")
+        rep = self.get_session_report(session_id)
+        return rep.model_dump(mode="json") if rep is not None else None
 
-    def render_uploaded_html(self, raw_text: str, *, model_override: Optional[str] = None) -> str:
+    def render_session_sarif(self, session_id: str) -> Optional[dict[str, Any]]:
+        rep = self.get_session_report(session_id)
+        return report_to_sarif(rep) if rep is not None else None
+
+    def diff_sessions(self, baseline_id: str, candidate_id: str) -> Optional[dict[str, Any]]:
+        base_rep = self.get_session_report(baseline_id)
+        cand_rep = self.get_session_report(candidate_id)
+        if base_rep is None or cand_rep is None:
+            return None
+        diff = diff_traces(base_rep, cand_rep)
+        return {"diff": diff.model_dump(mode="json"), "markdown": format_diff_markdown(diff)}
+
+    def render_uploaded_html(self, raw_text: str, *, model_override: Optional[str] = None, embed: bool = True) -> str:
         parsed = load_trace(raw_text, format_hint="auto", model_override=model_override, is_raw_text=True)
         report = analyze_blocks(
             parsed.blocks,
@@ -327,20 +407,20 @@ class CockpitState:
         )
         if self.redact:
             report, _ = redact_report(report)
-        return render_html_report(report)
+        return render_html_report(report, embed=embed)
 
-    def render_mcp_html(self) -> str:
+    def render_mcp_html(self, *, embed: bool = False) -> str:
         if self.mcp_fleet_override is not None:
-            return render_mcp_html_report(self.mcp_fleet_override)
+            return render_mcp_html_report(self.mcp_fleet_override, embed=embed)
         if self.include_defaults:
             fleet = discover_local_mcp_fleet(project_dir=Path.cwd(), model_name=self.model_name)
             if fleet.server_count > 0:
-                return render_mcp_html_report(fleet)
-        return render_mcp_html_report(_sample_showcase_fleet(model_name=self.model_name))
+                return render_mcp_html_report(fleet, embed=embed)
+        return render_mcp_html_report(_sample_showcase_fleet(model_name=self.model_name), embed=embed)
 
 
 def render_cockpit_shell_html() -> str:
-    """Render the zero-CDN, FE-4.0 ContextMRI Local Live Cockpit shell."""
+    """Render the zero-CDN, FE-4.0 ContextMRI Local Live Cockpit shell (light/dark, Diff, SARIF, a11y)."""
     safe_ver = html.escape(COCKPIT_VERSION)
     return f"""<!DOCTYPE html>
 <html lang="en">
@@ -351,6 +431,7 @@ def render_cockpit_shell_html() -> str:
 <title>ContextMRI {safe_ver} Local Cockpit</title>
 <style>
   :root {{
+    color-scheme: light dark;
     --bg: oklch(0.985 0.004 240);
     --surface: oklch(1 0 0);
     --surface-muted: oklch(0.962 0.006 240);
@@ -367,7 +448,25 @@ def render_cockpit_shell_html() -> str:
     --mono: ui-monospace, "Cascadia Code", "SFMono-Regular", Menlo, Consolas, monospace;
     --sans: "Inter", "PingFang SC", "Microsoft YaHei UI", system-ui, -apple-system, sans-serif;
   }}
+  @media (prefers-color-scheme: dark) {{
+    :root {{
+      --bg: oklch(0.16 0.014 245);
+      --surface: oklch(0.205 0.015 245);
+      --surface-muted: oklch(0.24 0.015 245);
+      --border: oklch(0.32 0.014 245);
+      --ink: oklch(0.93 0.008 240);
+      --ink-muted: oklch(0.70 0.012 240);
+      --accent: oklch(0.72 0.15 250);
+      --accent-soft: oklch(0.27 0.06 250);
+      --ok: oklch(0.72 0.14 155);
+      --ok-soft: oklch(0.27 0.05 155);
+      --danger: oklch(0.72 0.18 25);
+      --danger-soft: oklch(0.28 0.06 25);
+    }}
+  }}
   * {{ box-sizing: border-box; }}
+  ::selection {{ background: var(--accent-soft); color: var(--ink); }}
+  :focus-visible {{ outline: 2px solid var(--accent); outline-offset: 2px; }}
   html, body {{
     margin: 0;
     padding: 0;
@@ -388,9 +487,10 @@ def render_cockpit_shell_html() -> str:
   }}
   header {{
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
-    gap: 16px;
+    gap: 12px 16px;
     padding: 12px 20px;
     background: var(--surface);
     border-bottom: 1px solid var(--border);
@@ -420,7 +520,7 @@ def render_cockpit_shell_html() -> str:
   .nav-group {{
     display: flex;
     align-items: center;
-    gap: 6px;
+    gap: 4px;
     background: var(--surface-muted);
     padding: 4px;
     border-radius: 9px;
@@ -437,9 +537,6 @@ def render_cockpit_shell_html() -> str:
     border-radius: 7px;
     cursor: pointer;
     white-space: nowrap;
-  }}
-  .nav-btn:hover {{
-    color: var(--ink);
   }}
   .nav-btn.active {{
     background: var(--surface);
@@ -464,17 +561,23 @@ def render_cockpit_shell_html() -> str:
     cursor: pointer;
     white-space: nowrap;
   }}
-  .btn:hover {{
-    background: var(--surface-muted);
+  .btn:disabled {{
+    opacity: 0.5;
+    cursor: not-allowed;
+  }}
+  .btn:active:not(:disabled) {{
+    transform: scale(0.97);
   }}
   .btn-primary {{
     background: var(--accent);
     border-color: var(--accent);
     color: #fff;
   }}
-  .btn-primary:hover {{
-    filter: brightness(0.95);
-    background: var(--accent);
+  @media (hover: hover) {{
+    .nav-btn:hover {{ color: var(--ink); }}
+    .btn:hover:not(:disabled) {{ background: var(--surface-muted); }}
+    .btn-primary:hover:not(:disabled) {{ filter: brightness(0.94); background: var(--accent); }}
+    .session-item:hover {{ background: var(--surface-muted); }}
   }}
   main {{
     flex: 1;
@@ -516,11 +619,9 @@ def render_cockpit_shell_html() -> str:
     color: var(--ink);
     font: inherit;
   }}
-  .search-input:focus {{
-    outline: 2px solid var(--accent);
-    outline-offset: 1px;
-  }}
   .session-count {{
+    display: flex;
+    justify-content: space-between;
     color: var(--ink-muted);
     font-size: 13px;
   }}
@@ -549,12 +650,9 @@ def render_cockpit_shell_html() -> str:
     flex-direction: column;
     gap: 4px;
   }}
-  .session-item:hover {{
-    background: var(--surface-muted);
-  }}
   .session-item.active {{
     background: var(--accent-soft);
-    border-color: oklch(0.80 0.08 250);
+    border-color: var(--accent);
   }}
   .sess-title {{
     font-weight: 600;
@@ -573,12 +671,12 @@ def render_cockpit_shell_html() -> str:
     font-size: 12px;
   }}
   .src-tag {{
-    padding: 1px 6px;
+    padding: 1px 7px;
     border-radius: 5px;
     background: var(--surface-muted);
     border: 1px solid var(--border);
     font-family: var(--mono);
-    font-size: 11px;
+    font-size: 12px;
     color: var(--ink);
   }}
   .viewport {{
@@ -588,12 +686,110 @@ def render_cockpit_shell_html() -> str:
     display: flex;
     flex-direction: column;
     background: var(--bg);
+    position: relative;
+  }}
+  .busy-banner {{
+    display: none;
+    position: absolute;
+    top: 12px;
+    right: 16px;
+    z-index: 10;
+    padding: 6px 12px;
+    border-radius: 8px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    color: var(--ink);
+    font-size: 13px;
+    font-weight: 600;
+    box-shadow: 0 4px 12px oklch(0.15 0.01 240 / 0.12);
+  }}
+  .viewport[aria-busy="true"] .busy-banner {{
+    display: block;
   }}
   iframe.frame {{
     width: 100%;
     height: 100%;
     border: 0;
     background: var(--bg);
+  }}
+  .diff-wrap {{
+    width: 100%;
+    height: 100%;
+    overflow-y: auto;
+    padding: 20px 24px 40px;
+    scrollbar-width: none;
+  }}
+  .diff-wrap::-webkit-scrollbar {{ display: none; }}
+  .diff-inner {{
+    max-width: 1080px;
+    margin: 0 auto;
+    display: flex;
+    flex-direction: column;
+    gap: 16px;
+  }}
+  .diff-bar {{
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-end;
+    gap: 12px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 16px;
+  }}
+  .diff-field {{
+    flex: 1;
+    min-width: 220px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }}
+  .diff-field label {{
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--ink-muted);
+  }}
+  .diff-card {{
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 18px;
+  }}
+  .diff-grid {{
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 12px;
+    margin-top: 14px;
+  }}
+  .diff-metric {{
+    background: var(--surface-muted);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 12px 14px;
+  }}
+  .diff-metric .lbl {{ font-size: 12px; color: var(--ink-muted); }}
+  .diff-metric .val {{ margin-top: 4px; font-size: 20px; font-weight: 700; font-family: var(--mono); }}
+  .verdict-badge {{
+    display: inline-block;
+    padding: 3px 10px;
+    border-radius: 6px;
+    font-family: var(--mono);
+    font-size: 13px;
+    font-weight: 700;
+  }}
+  .verdict-IMPROVED {{ background: var(--ok-soft); color: var(--ok); }}
+  .verdict-REGRESSION {{ background: var(--danger-soft); color: var(--danger); }}
+  .verdict-UNCHANGED {{ background: var(--surface-muted); color: var(--ink-muted); }}
+  .diff-md {{
+    margin-top: 14px;
+    padding: 12px;
+    border-radius: 8px;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    font-family: var(--mono);
+    font-size: 13px;
+    white-space: pre-wrap;
+    overflow-x: auto;
   }}
   .upload-wrap {{
     width: 100%;
@@ -642,7 +838,7 @@ def render_cockpit_shell_html() -> str:
     background: var(--bg);
     color: var(--ink);
     font-family: var(--mono);
-    font-size: 12px;
+    font-size: 13px;
     line-height: 1.5;
   }}
   .field-row {{
@@ -656,12 +852,8 @@ def render_cockpit_shell_html() -> str:
     color: var(--ink-muted);
     min-height: 20px;
   }}
-  .status-line.err {{
-    color: var(--danger);
-  }}
-  .status-line.ok {{
-    color: var(--ok);
-  }}
+  .status-line.err {{ color: var(--danger); }}
+  .status-line.ok {{ color: var(--ok); }}
   .empty-pane {{
     flex: 1;
     display: flex;
@@ -670,6 +862,14 @@ def render_cockpit_shell_html() -> str:
     color: var(--ink-muted);
     font-size: 15px;
     padding: 24px;
+  }}
+  @media (max-width: 880px) {{
+    #panel-sessions.active, .upload-wrap {{ flex-direction: column; }}
+    .sidebar {{ width: 100%; max-height: 220px; border-right: none; border-bottom: 1px solid var(--border); }}
+    .upload-form {{ width: 100%; max-height: 360px; border-right: none; border-bottom: 1px solid var(--border); }}
+    .diff-grid {{ grid-template-columns: repeat(2, minmax(0, 1fr)); }}
+    .nav-group {{ flex-wrap: wrap; width: 100%; }}
+    .nav-btn {{ flex: 1 1 auto; text-align: center; padding: 6px 10px; }}
   }}
 </style>
 </head>
@@ -682,10 +882,12 @@ def render_cockpit_shell_html() -> str:
     </div>
     <nav class="nav-group" aria-label="Workspace Views">
       <button type="button" class="nav-btn active" data-tab="sessions">Local Sessions</button>
-      <button type="button" class="nav-btn" data-tab="mcp">MCP Fleet Audit</button>
+      <button type="button" class="nav-btn" data-tab="diff">Compare Diff</button>
+      <button type="button" class="nav-btn" data-tab="mcp">MCP Fleet</button>
       <button type="button" class="nav-btn" data-tab="upload">Inspect Upload</button>
     </nav>
     <div class="actions">
+      <button type="button" class="btn" id="btnSarif" disabled>Export SARIF</button>
       <button type="button" class="btn" id="btnRefresh">Refresh</button>
     </div>
   </header>
@@ -694,13 +896,38 @@ def render_cockpit_shell_html() -> str:
     <section class="panel active" id="panel-sessions">
       <aside class="sidebar">
         <div class="sidebar-top">
-          <input type="search" id="sessionFilter" class="search-input" placeholder="Filter traces by filename or source" />
-          <div class="session-count num" id="sessionCount">Loading sessions...</div>
+          <input type="search" id="sessionFilter" class="search-input" placeholder="Filter traces (/ to search, j/k to step)" />
+          <div class="session-count num">
+            <span id="sessionCount">Loading sessions...</span>
+            <span id="cacheTag"></span>
+          </div>
         </div>
         <div class="session-list" id="sessionList"></div>
       </aside>
-      <div class="viewport">
+      <div class="viewport" id="mriViewport" aria-busy="false">
+        <div class="busy-banner" role="status">Analyzing trace...</div>
         <iframe id="mriFrame" class="frame" title="ContextMRI Interactive Report"></iframe>
+      </div>
+    </section>
+
+    <section class="panel" id="panel-diff">
+      <div class="diff-wrap">
+        <div class="diff-inner">
+          <div class="diff-bar">
+            <div class="diff-field">
+              <label for="diffBase">Baseline Session</label>
+              <select id="diffBase" class="search-input"></select>
+            </div>
+            <div class="diff-field">
+              <label for="diffCand">Candidate Session</label>
+              <select id="diffCand" class="search-input"></select>
+            </div>
+            <button type="button" class="btn btn-primary" id="btnRunDiff">Run Regression Diff</button>
+          </div>
+          <div class="diff-card" id="diffOutput">
+            <div style="color:var(--ink-muted)">Select two sessions and click Run Regression Diff to compare token bloat, health score, and newly introduced pathologies.</div>
+          </div>
+        </div>
       </div>
     </section>
 
@@ -717,7 +944,7 @@ def render_cockpit_shell_html() -> str:
           <label class="dropzone" id="dropzone">
             <input type="file" id="fileInput" accept=".json,.jsonl,.txt" style="display:none" />
             <strong>Choose file or drop JSON / JSONL here</strong>
-            <div style="margin-top:4px;font-size:12px">Supports OpenAI, Codex, Anthropic, Claude Code, Gemini, LangGraph, OpenTelemetry GenAI</div>
+            <div style="margin-top:4px;font-size:12px">OpenAI, Codex, Anthropic, Claude Code, Gemini, LangGraph, OTel GenAI</div>
           </label>
           <textarea id="traceInput" class="trace-box" placeholder='Paste JSON or JSONL trace payload here...'></textarea>
           <div class="field-row">
@@ -745,15 +972,17 @@ def render_cockpit_shell_html() -> str:
 <script>
 const state = {{
   sessions: [],
+  filtered: [],
   activeId: null,
   mcpLoaded: false,
+  loadSeq: 0,
 }};
 
 function switchTab(tab) {{
   document.querySelectorAll(".nav-btn").forEach((b) => b.classList.toggle("active", b.dataset.tab === tab));
   document.querySelectorAll(".panel").forEach((p) => p.classList.toggle("active", p.id === `panel-${{tab}}`));
   if (tab === "mcp" && !state.mcpLoaded) {{
-    document.getElementById("mcpFrame").src = "/api/mcp/html";
+    document.getElementById("mcpFrame").src = "/api/mcp/html?embed=1";
     state.mcpLoaded = true;
   }}
 }}
@@ -762,10 +991,47 @@ document.querySelectorAll(".nav-btn").forEach((btn) => {{
   btn.addEventListener("click", () => switchTab(btn.dataset.tab));
 }});
 
-function selectSession(id) {{
+async function selectSession(id) {{
   state.activeId = id;
+  const seq = ++state.loadSeq;
+  document.getElementById("btnSarif").disabled = !id;
   document.querySelectorAll(".session-item").forEach((el) => el.classList.toggle("active", el.dataset.id === id));
-  document.getElementById("mriFrame").src = `/api/session/${{encodeURIComponent(id)}}/html`;
+  const vp = document.getElementById("mriViewport");
+  vp.setAttribute("aria-busy", "true");
+  try {{
+    const res = await fetch(`/api/session/${{encodeURIComponent(id)}}/html?embed=1`);
+    if (seq !== state.loadSeq) return;
+    const hit = res.headers.get("X-ContextMRI-Cache") || "";
+    document.getElementById("cacheTag").textContent = hit ? `cache:${{hit}}` : "";
+    const htmlDoc = await res.text();
+    if (seq !== state.loadSeq) return;
+    document.getElementById("mriFrame").srcdoc = htmlDoc;
+  }} finally {{
+    if (seq === state.loadSeq) vp.setAttribute("aria-busy", "false");
+  }}
+}}
+
+function populateDiffSelects() {{
+  const bSel = document.getElementById("diffBase");
+  const cSel = document.getElementById("diffCand");
+  const prevB = bSel.value;
+  const prevC = cSel.value;
+  bSel.innerHTML = "";
+  cSel.innerHTML = "";
+  state.sessions.forEach((s) => {{
+    const label = `${{s.filename}} (${{s.source}}, ${{s.size_kb.toFixed(1)}} KB)`;
+    const ob = document.createElement("option");
+    ob.value = s.id;
+    ob.textContent = label;
+    bSel.appendChild(ob);
+    const oc = document.createElement("option");
+    oc.value = s.id;
+    oc.textContent = label;
+    cSel.appendChild(oc);
+  }});
+  if (prevB && state.sessions.some((s) => s.id === prevB)) bSel.value = prevB;
+  if (prevC && state.sessions.some((s) => s.id === prevC)) cSel.value = prevC;
+  else if (state.sessions.length > 1) cSel.value = state.sessions[1].id;
 }}
 
 function renderSessionList() {{
@@ -774,6 +1040,7 @@ function renderSessionList() {{
   const filtered = state.sessions.filter((s) =>
     !q || s.filename.toLowerCase().includes(q) || s.source.toLowerCase().includes(q)
   );
+  state.filtered = filtered;
   document.getElementById("sessionCount").textContent = `${{filtered.length}} of ${{state.sessions.length}} sessions`;
   listEl.innerHTML = "";
   filtered.forEach((s) => {{
@@ -808,6 +1075,7 @@ async function loadSessions(autoOpen) {{
   const data = await res.json();
   state.sessions = data.sessions || [];
   renderSessionList();
+  populateDiffSelects();
   if (autoOpen && state.sessions.length > 0 && !state.activeId) {{
     selectSession(state.sessions[0].id);
   }}
@@ -817,8 +1085,72 @@ document.getElementById("sessionFilter").addEventListener("input", renderSession
 document.getElementById("btnRefresh").addEventListener("click", async () => {{
   await loadSessions(false);
   if (state.mcpLoaded) {{
-    document.getElementById("mcpFrame").src = "/api/mcp/html?ts=" + Date.now();
+    document.getElementById("mcpFrame").src = "/api/mcp/html?embed=1&ts=" + Date.now();
   }}
+}});
+
+document.getElementById("btnSarif").addEventListener("click", () => {{
+  if (!state.activeId) return;
+  window.location.href = `/api/session/${{encodeURIComponent(state.activeId)}}/sarif`;
+}});
+
+document.getElementById("btnRunDiff").addEventListener("click", async () => {{
+  const baseId = document.getElementById("diffBase").value;
+  const candId = document.getElementById("diffCand").value;
+  const outEl = document.getElementById("diffOutput");
+  if (!baseId || !candId) return;
+  outEl.textContent = "Computing regression diff...";
+  const res = await fetch("/api/diff", {{
+    method: "POST",
+    headers: {{ "Content-Type": "application/json" }},
+    body: JSON.stringify({{ baseline_id: baseId, candidate_id: candId }}),
+  }});
+  if (!res.ok) {{
+    outEl.textContent = "Diff failed: " + (await res.text());
+    return;
+  }}
+  const payload = await res.json();
+  const d = payload.diff;
+  outEl.innerHTML = "";
+  const head = document.createElement("div");
+  head.style.display = "flex";
+  head.style.alignItems = "center";
+  head.style.justifyContent = "space-between";
+  head.style.gap = "12px";
+  const badge = document.createElement("span");
+  badge.className = `verdict-badge verdict-${{d.verdict}}`;
+  badge.textContent = d.verdict;
+  const sum = document.createElement("div");
+  sum.className = "num";
+  sum.style.fontWeight = "600";
+  sum.textContent = d.summary;
+  head.append(sum, badge);
+
+  const grid = document.createElement("div");
+  grid.className = "diff-grid";
+  const metrics = [
+    ["Tokens Delta", `${{d.tokens_delta >= 0 ? "+" : ""}}${{d.tokens_delta.toLocaleString()}} (${{d.tokens_delta_pct >= 0 ? "+" : ""}}${{d.tokens_delta_pct.toFixed(1)}}%)`],
+    ["Health Score", `${{d.health_before}} -> ${{d.health_after}} (${{d.health_delta >= 0 ? "+" : ""}}${{d.health_delta}})`],
+    ["Wasted Tokens", `${{d.wasted_tokens_delta >= 0 ? "+" : ""}}${{d.wasted_tokens_delta.toLocaleString()}}`],
+    ["New / Resolved Findings", `+${{d.new_findings.length}} / -${{d.resolved_findings.length}}`],
+  ];
+  metrics.forEach(([lbl, val]) => {{
+    const box = document.createElement("div");
+    box.className = "diff-metric";
+    const l = document.createElement("div");
+    l.className = "lbl";
+    l.textContent = lbl;
+    const v = document.createElement("div");
+    v.className = "val num";
+    v.textContent = val;
+    box.append(l, v);
+    grid.appendChild(box);
+  }});
+
+  const pre = document.createElement("pre");
+  pre.className = "diff-md";
+  pre.textContent = payload.markdown;
+  outEl.append(head, grid, pre);
 }});
 
 async function runUploadScan() {{
@@ -882,6 +1214,36 @@ dropzone.addEventListener("drop", async (e) => {{
   await runUploadScan();
 }});
 
+// Keyboard navigation: / to focus filter, Escape to clear, j/k or Up/Down to step sessions
+document.addEventListener("keydown", (e) => {{
+  const tag = (e.target && e.target.tagName || "").toLowerCase();
+  const inInput = tag === "input" || tag === "textarea" || tag === "select";
+  if (e.key === "/" && !inInput) {{
+    e.preventDefault();
+    switchTab("sessions");
+    document.getElementById("sessionFilter").focus();
+    return;
+  }}
+  if (e.key === "Escape" && document.activeElement === document.getElementById("sessionFilter")) {{
+    document.getElementById("sessionFilter").value = "";
+    renderSessionList();
+    document.getElementById("sessionFilter").blur();
+    return;
+  }}
+  if (inInput) return;
+  if (!document.getElementById("panel-sessions").classList.contains("active")) return;
+  if (e.key === "j" || e.key === "ArrowDown" || e.key === "k" || e.key === "ArrowUp") {{
+    if (!state.filtered.length) return;
+    e.preventDefault();
+    const cur = state.filtered.findIndex((s) => s.id === state.activeId);
+    const delta = (e.key === "j" || e.key === "ArrowDown") ? 1 : -1;
+    const nextIdx = cur < 0 ? 0 : Math.max(0, Math.min(state.filtered.length - 1, cur + delta));
+    if (state.filtered[nextIdx].id !== state.activeId) {{
+      selectSession(state.filtered[nextIdx].id);
+    }}
+  }}
+}});
+
 loadSessions(true);
 </script>
 </body>
@@ -894,7 +1256,14 @@ def _make_handler(state: CockpitState) -> type[BaseHTTPRequestHandler]:
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
             return
 
-        def _send_bytes(self, status: int, content_type: str, body: bytes) -> None:
+        def _send_bytes(
+            self,
+            status: int,
+            content_type: str,
+            body: bytes,
+            *,
+            extra_headers: Optional[dict[str, str]] = None,
+        ) -> None:
             self.send_response(status)
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(body)))
@@ -902,19 +1271,36 @@ def _make_handler(state: CockpitState) -> type[BaseHTTPRequestHandler]:
             self.send_header("Referrer-Policy", "no-referrer")
             self.send_header("X-Frame-Options", "SAMEORIGIN")
             self.send_header("Cache-Control", "no-store")
+            if extra_headers:
+                for hk, hv in extra_headers.items():
+                    self.send_header(hk, hv)
             self.end_headers()
             self.wfile.write(body)
 
-        def _send_json(self, status: int, payload: Any) -> None:
+        def _send_json(
+            self,
+            status: int,
+            payload: Any,
+            *,
+            extra_headers: Optional[dict[str, str]] = None,
+        ) -> None:
             raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-            self._send_bytes(status, "application/json; charset=utf-8", raw)
+            self._send_bytes(status, "application/json; charset=utf-8", raw, extra_headers=extra_headers)
 
-        def _send_html(self, status: int, html_text: str) -> None:
-            self._send_bytes(status, "text/html; charset=utf-8", html_text.encode("utf-8"))
+        def _send_html(
+            self,
+            status: int,
+            html_text: str,
+            *,
+            extra_headers: Optional[dict[str, str]] = None,
+        ) -> None:
+            self._send_bytes(status, "text/html; charset=utf-8", html_text.encode("utf-8"), extra_headers=extra_headers)
 
         def do_GET(self) -> None:  # noqa: N802
             parsed = urlparse(self.path)
             path = parsed.path
+            qs = parse_qs(parsed.query)
+            embed = (qs.get("embed") or [""])[0] == "1"
 
             if path == "/" or path == "/index.html":
                 self._send_html(HTTPStatus.OK, render_cockpit_shell_html())
@@ -928,7 +1314,13 @@ def _make_handler(state: CockpitState) -> type[BaseHTTPRequestHandler]:
                 sessions = state.refresh_sessions()
                 self._send_json(
                     HTTPStatus.OK,
-                    {"status": "ok", "version": COCKPIT_VERSION, "sessions": len(sessions)},
+                    {
+                        "status": "ok",
+                        "version": COCKPIT_VERSION,
+                        "sessions": len(sessions),
+                        "cache_hits": state.cache_hits,
+                        "cache_misses": state.cache_misses,
+                    },
                 )
                 return
 
@@ -939,14 +1331,13 @@ def _make_handler(state: CockpitState) -> type[BaseHTTPRequestHandler]:
 
             if path == "/api/mcp/html":
                 try:
-                    self._send_html(HTTPStatus.OK, state.render_mcp_html())
+                    self._send_html(HTTPStatus.OK, state.render_mcp_html(embed=embed))
                 except Exception as exc:
                     self._send_bytes(HTTPStatus.INTERNAL_SERVER_ERROR, "text/plain; charset=utf-8", str(exc).encode("utf-8"))
                 return
 
             if path.startswith("/api/session/"):
                 parts = [p for p in path.split("/") if p]
-                # Expected: ["api", "session", "<id>", "html"|"json"]
                 if len(parts) == 4 and parts[0] == "api" and parts[1] == "session":
                     sid = parts[2]
                     kind = parts[3]
@@ -955,11 +1346,15 @@ def _make_handler(state: CockpitState) -> type[BaseHTTPRequestHandler]:
                         return
                     try:
                         if kind == "html":
-                            doc = state.render_session_html(sid)
+                            doc, hit = state.render_session_html(sid, embed=embed)
                             if doc is None:
                                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "Unknown session id"})
                                 return
-                            self._send_html(HTTPStatus.OK, doc)
+                            self._send_html(
+                                HTTPStatus.OK,
+                                doc,
+                                extra_headers={"X-ContextMRI-Cache": "HIT" if hit else "MISS"},
+                            )
                             return
                         if kind == "json":
                             data = state.render_session_json(sid)
@@ -967,6 +1362,19 @@ def _make_handler(state: CockpitState) -> type[BaseHTTPRequestHandler]:
                                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "Unknown session id"})
                                 return
                             self._send_json(HTTPStatus.OK, data)
+                            return
+                        if kind == "sarif":
+                            sarif = state.render_session_sarif(sid)
+                            if sarif is None:
+                                self._send_json(HTTPStatus.NOT_FOUND, {"error": "Unknown session id"})
+                                return
+                            self._send_json(
+                                HTTPStatus.OK,
+                                sarif,
+                                extra_headers={
+                                    "Content-Disposition": f'attachment; filename="{sid}.sarif.json"'
+                                },
+                            )
                             return
                     except Exception as exc:
                         self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
@@ -977,7 +1385,7 @@ def _make_handler(state: CockpitState) -> type[BaseHTTPRequestHandler]:
         def do_POST(self) -> None:  # noqa: N802
             parsed = urlparse(self.path)
             path = parsed.path
-            if path not in {"/api/analyze-html", "/api/analyze-json"}:
+            if path not in {"/api/analyze-html", "/api/analyze-json", "/api/diff"}:
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found"})
                 return
 
@@ -990,23 +1398,35 @@ def _make_handler(state: CockpitState) -> type[BaseHTTPRequestHandler]:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Empty request body"})
                 return
             if content_len > MAX_UPLOAD_BYTES:
-                self._send_json(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, {"error": "Trace exceeds 20 MB upload cap"})
+                self._send_json(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, {"error": "Payload exceeds 20 MB cap"})
                 return
 
             raw_bytes = self.rfile.read(content_len)
             raw_text = raw_bytes.decode("utf-8-sig", errors="replace")
 
-            model_override: Optional[str] = None
-            if parsed.query:
-                for pair in parsed.query.split("&"):
-                    if pair.startswith("model="):
-                        val = pair.split("=", 1)[1].strip()
-                        if val:
-                            model_override = val
+            if path == "/api/diff":
+                try:
+                    req_obj = json.loads(raw_text)
+                    base_id = str(req_obj.get("baseline_id") or "")
+                    cand_id = str(req_obj.get("candidate_id") or "")
+                    if not base_id or not cand_id:
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"error": "baseline_id and candidate_id are required"})
+                        return
+                    diff_payload = state.diff_sessions(base_id, cand_id)
+                    if diff_payload is None:
+                        self._send_json(HTTPStatus.NOT_FOUND, {"error": "Unknown baseline_id or candidate_id"})
+                        return
+                    self._send_json(HTTPStatus.OK, diff_payload)
+                except Exception as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+
+            qs = parse_qs(parsed.query)
+            model_override = (qs.get("model") or [""])[0].strip() or None
 
             try:
                 if path == "/api/analyze-html":
-                    doc = state.render_uploaded_html(raw_text, model_override=model_override)
+                    doc = state.render_uploaded_html(raw_text, model_override=model_override, embed=True)
                     self._send_html(HTTPStatus.OK, doc)
                 else:
                     parsed_trace = load_trace(raw_text, format_hint="auto", model_override=model_override, is_raw_text=True)

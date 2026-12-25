@@ -10,6 +10,7 @@ Hardened for real production stdio MCP servers:
 
 from __future__ import annotations
 
+import concurrent.futures
 import json
 import math
 import queue
@@ -17,6 +18,7 @@ import re
 import subprocess
 import sys
 import threading
+import time
 from collections import Counter, deque
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -26,7 +28,7 @@ from .surgeon import trim_verbose_text
 from .tokenizer import estimate_tokens
 
 PROXY_SERVER_NAME = "context-mri-proxy"
-PROXY_SERVER_VERSION = "3.0.0"
+PROXY_SERVER_VERSION = "3.1.0"
 PROTOCOL_VERSION = "2024-11-05"
 
 _TERM_RE = re.compile(r"[a-zA-Z0-9_]{2,}|[\u4e00-\u9fff]{1,2}")
@@ -98,10 +100,14 @@ class DownstreamStdioClient:
         *,
         rpc_timeout: float = 30.0,
         auto_restart: bool = True,
+        max_restarts: int = 3,
+        restart_window_sec: float = 60.0,
     ) -> None:
         self.spec = spec
         self.rpc_timeout = max(1.0, float(rpc_timeout))
         self.auto_restart = auto_restart
+        self.max_restarts = max(0, int(max_restarts))
+        self.restart_window_sec = max(1.0, float(restart_window_sec))
         self._proc: Optional[subprocess.Popen[str]] = None
         self._next_id = 1
         self._lock = threading.Lock()
@@ -109,6 +115,8 @@ class DownstreamStdioClient:
         self._restart_lock = threading.Lock()
         self._gen = 0
         self.restart_count = 0
+        self._restart_timestamps: deque[float] = deque()
+        self.circuit_open = False
         self._pending: dict[int, queue.Queue[dict[str, Any]]] = {}
         self._stderr_ring: deque[str] = deque(maxlen=200)
         self._notifications: deque[dict[str, Any]] = deque(maxlen=100)
@@ -202,14 +210,29 @@ class DownstreamStdioClient:
         return self._proc is not None and self._proc.poll() is None and not self._closed.is_set()
 
     def ensure_restarted(self, failed_gen: int) -> list[dict[str, Any]]:
-        """Coalesced thread-safe restart when a downstream child crashes or closes stdout."""
+        """Coalesced thread-safe restart with sliding-window circuit breaker and progressive backoff."""
         with self._restart_lock:
             if self._gen != failed_gen and self.is_alive():
                 return []
+            now = time.monotonic()
+            while self._restart_timestamps and (now - self._restart_timestamps[0]) > self.restart_window_sec:
+                self._restart_timestamps.popleft()
+            if len(self._restart_timestamps) >= self.max_restarts:
+                self.circuit_open = True
+                raise RuntimeError(
+                    f"Downstream MCP server '{self.spec.name}' tripped restart circuit breaker "
+                    f"({self.max_restarts} restarts within {int(self.restart_window_sec)}s). "
+                    f"stderr={self.stderr_tail()}"
+                )
+            backoff = min(0.25, 0.04 * len(self._restart_timestamps))
+            if backoff > 0:
+                time.sleep(backoff)
             self.close()
+            self._restart_timestamps.append(time.monotonic())
             tools = self.start()
             self.restart_count += 1
             self._gen += 1
+            self.circuit_open = False
             return tools
 
     def call_tool(self, tool_name: str, arguments: dict[str, Any]) -> dict[str, Any]:
@@ -300,6 +323,7 @@ class DeferredMCPProxy:
         max_output_tokens: int = 2500,
         rpc_timeout: float = 30.0,
         auto_restart: bool = True,
+        max_restarts: int = 3,
         model_name: str = "claude-sonnet-4-5",
     ) -> None:
         self.specs = list(downstream_specs)
@@ -307,6 +331,7 @@ class DeferredMCPProxy:
         self.max_output_tokens = max(200, int(max_output_tokens))
         self.rpc_timeout = rpc_timeout
         self.auto_restart = auto_restart
+        self.max_restarts = max_restarts
         self.model_name = model_name
 
         self._clients: dict[str, DownstreamStdioClient] = {}
@@ -330,9 +355,33 @@ class DeferredMCPProxy:
         multi = len(self.specs) > 1
         raw_to_qualified: dict[str, list[str]] = {}
 
-        for spec in self.specs:
-            client = DownstreamStdioClient(spec, rpc_timeout=self.rpc_timeout, auto_restart=self.auto_restart)
-            tools = client.start()
+        def _boot_one(spec: DownstreamServerSpec) -> tuple[DownstreamServerSpec, DownstreamStdioClient, list[dict[str, Any]]]:
+            c = DownstreamStdioClient(
+                spec,
+                rpc_timeout=self.rpc_timeout,
+                auto_restart=self.auto_restart,
+                max_restarts=self.max_restarts,
+            )
+            try:
+                t_list = c.start()
+            except Exception:
+                c.close()
+                raise
+            return spec, c, t_list
+
+        booted: list[tuple[DownstreamServerSpec, DownstreamStdioClient, list[dict[str, Any]]]] = []
+        try:
+            if len(self.specs) > 1:
+                with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(self.specs))) as pool:
+                    booted = list(pool.map(_boot_one, self.specs))
+            else:
+                booted = [_boot_one(spec) for spec in self.specs]
+        except Exception:
+            for _sp, c, _tl in booted:
+                c.close()
+            raise
+
+        for spec, client, tools in booted:
             srv_name = spec.name or str(client.server_info.get("name") or "downstream")
             self._clients[srv_name] = client
 

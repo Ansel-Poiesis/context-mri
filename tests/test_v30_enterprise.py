@@ -601,7 +601,7 @@ class TestV30ProxyResilienceAndCockpit(unittest.TestCase):
             with urllib.request.urlopen(f"{base}/api/health", timeout=5) as r:
                 h = json.loads(r.read().decode("utf-8"))
                 self.assertEqual(h["status"], "ok")
-                self.assertEqual(h["version"], "3.0.0")
+                self.assertEqual(h["version"], "3.1.0")
 
             with urllib.request.urlopen(f"{base}/api/sessions", timeout=5) as r:
                 sdata = json.loads(r.read().decode("utf-8"))

@@ -134,19 +134,27 @@ def compute_attention_slots(blocks: list[ContextBlock]) -> list[AttentionSlot]:
     if total_tokens <= 0:
         return []
 
+    factor = compute_context_length_risk_factor(total_tokens)
+    inv_total = 1.0 / total_tokens
+    exp = math.exp
     slots: list[AttentionSlot] = []
     cursor = 0
     for blk in blocks:
-        tok = max(1, blk.tokens)
+        tok = blk.tokens if blk.tokens > 1 else 1
         start_tok = cursor
         end_tok = cursor + tok
         cursor = end_tok
 
-        start_ratio = start_tok / total_tokens
-        end_ratio = end_tok / total_tokens
-        mid_ratio = (start_ratio + end_ratio) / 2.0
-        weight = attention_u_curve(mid_ratio, total_tokens=total_tokens)
-        zone = classify_attention_zone(mid_ratio)
+        start_ratio = start_tok * inv_total
+        end_ratio = end_tok * inv_total
+        mid_ratio = (start_ratio + end_ratio) * 0.5
+        p = 0.0 if mid_ratio < 0.0 else (1.0 if mid_ratio > 1.0 else mid_ratio)
+        primacy = exp(-7.5 * p)
+        recency = 0.94 * exp(-6.5 * (1.0 - p))
+        asymptotic = 0.22 + 0.78 * (primacy if primacy >= recency else recency)
+        w = 1.0 - factor * (1.0 - asymptotic)
+        weight = round(1.0 if w > 1.0 else (0.22 if w < 0.22 else w), 4)
+        zone = "primacy" if mid_ratio <= 0.16 else ("recency" if mid_ratio >= 0.84 else "middle_trough")
 
         risk = "safe"
         if blk.has_constraint:
@@ -156,7 +164,7 @@ def compute_attention_slots(blocks: list[ContextBlock]) -> list[AttentionSlot]:
                 risk = "watch"
 
         slots.append(
-            AttentionSlot(
+            AttentionSlot.model_construct(
                 block_index=blk.index,
                 start_token=start_tok,
                 end_token=end_tok,
@@ -692,12 +700,13 @@ def _score_block_signals(
 
     scored: list[ContextBlock] = []
     for blk in blocks:
-        base = 1.0
-        if blk.block_type == "thinking":
-            base = 0.65
+        base = 0.65 if blk.block_type == "thinking" else 1.0
         pen = penalties.get(blk.index, 0.0)
         sig = round(max(0.04, base * (1.0 - pen)), 3)
-        scored.append(blk.model_copy(update={"signal_score": sig}))
+        if blk.signal_score == sig:
+            scored.append(blk)
+        else:
+            scored.append(blk.model_copy(update={"signal_score": sig}))
     return scored
 
 

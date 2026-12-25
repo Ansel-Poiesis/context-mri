@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 from typing import Any, Union
 
+from .io_utils import atomic_write_text
 from .mcp_auditor import META_SEARCH_TOOL_TOKENS, MCPAuditReport, MCPFleetAuditReport, build_fleet_report
 from .tokenizer import MODEL_SPECS
 
@@ -32,14 +33,15 @@ def _build_mcp_html_payload(report: Union[MCPAuditReport, MCPFleetAuditReport]) 
     }
 
 
-def render_mcp_html_report(report: Union[MCPAuditReport, MCPFleetAuditReport]) -> str:
+def render_mcp_html_report(report: Union[MCPAuditReport, MCPFleetAuditReport], *, embed: bool = False) -> str:
     """Render a zero-CDN interactive HTML report for single-server or multi-server MCP schema audits."""
     payload = _build_mcp_html_payload(report)
-    json_blob = json.dumps(payload, ensure_ascii=False).replace("</", "<\\/")
+    json_blob = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).replace("</", "<\\/")
     title_suffix = f"{len(payload['servers'])} MCP Servers" if len(payload["servers"]) > 1 else (
         payload["servers"][0]["server_name"] if payload["servers"] else "MCP Audit"
     )
     safe_title = html.escape(f"ContextMRI MCP Audit | {title_suffix}")
+    body_cls = ' class="embed-mode"' if embed else ""
 
     return f"""<!DOCTYPE html>
 <html lang="zh-CN">
@@ -49,6 +51,7 @@ def render_mcp_html_report(report: Union[MCPAuditReport, MCPFleetAuditReport]) -
 <title>{safe_title}</title>
 <style>
   :root {{
+    color-scheme: light dark;
     --bg: oklch(0.985 0.004 240);
     --surface: oklch(1 0 0);
     --surface-muted: oklch(0.962 0.006 240);
@@ -67,7 +70,27 @@ def render_mcp_html_report(report: Union[MCPAuditReport, MCPFleetAuditReport]) -
     --mono: ui-monospace, "Cascadia Code", "SFMono-Regular", Menlo, Consolas, monospace;
     --sans: "Inter", "PingFang SC", "Microsoft YaHei UI", system-ui, -apple-system, sans-serif;
   }}
+  @media (prefers-color-scheme: dark) {{
+    :root {{
+      --bg: oklch(0.16 0.014 245);
+      --surface: oklch(0.205 0.015 245);
+      --surface-muted: oklch(0.24 0.015 245);
+      --border: oklch(0.32 0.014 245);
+      --ink: oklch(0.93 0.008 240);
+      --ink-muted: oklch(0.70 0.012 240);
+      --accent: oklch(0.72 0.15 250);
+      --accent-soft: oklch(0.27 0.06 250);
+      --ok: oklch(0.72 0.14 155);
+      --ok-soft: oklch(0.27 0.05 155);
+      --warn: oklch(0.78 0.14 70);
+      --warn-soft: oklch(0.28 0.05 70);
+      --danger: oklch(0.72 0.18 25);
+      --danger-soft: oklch(0.28 0.06 25);
+    }}
+  }}
   * {{ box-sizing: border-box; }}
+  ::selection {{ background: var(--accent-soft); color: var(--ink); }}
+  :focus-visible {{ outline: 2px solid var(--accent); outline-offset: 2px; }}
   body {{
     margin: 0;
     background: var(--bg);
@@ -76,7 +99,17 @@ def render_mcp_html_report(report: Union[MCPAuditReport, MCPFleetAuditReport]) -
     font-size: 14px;
     line-height: 1.65;
     -webkit-font-smoothing: antialiased;
+    scrollbar-width: none;
   }}
+  body::-webkit-scrollbar {{ display: none; }}
+  body.embed-mode header h1 {{ display: none; }}
+  body.embed-mode .wrap {{ padding-top: 14px; }}
+  @media (hover: hover) {{
+    button:hover {{ background: var(--surface-muted); }}
+    button.primary:hover {{ filter: brightness(0.92); background: var(--ink); }}
+    .srv-chip:hover {{ border-color: var(--accent); }}
+  }}
+  button:active {{ transform: scale(0.97); }}
   .num {{ font-variant-numeric: tabular-nums; }}
   .wrap {{ max-width: 1220px; margin: 0 auto; padding: 24px 20px 56px; }}
   header {{
@@ -175,9 +208,9 @@ def render_mcp_html_report(report: Union[MCPAuditReport, MCPFleetAuditReport]) -
   .mono {{ font-family: var(--mono); font-size: 12px; }}
   .badge {{
     display: inline-block;
-    padding: 1px 7px;
+    padding: 2px 8px;
     border-radius: 5px;
-    font-size: 11px;
+    font-size: 12px;
     font-weight: 600;
     white-space: nowrap;
   }}
@@ -198,7 +231,7 @@ def render_mcp_html_report(report: Union[MCPAuditReport, MCPFleetAuditReport]) -
   }}
 </style>
 </head>
-<body>
+<body{body_cls}>
 <div class="wrap">
   <header>
     <div>
@@ -518,6 +551,9 @@ document.getElementById("exportBtn").addEventListener("click", () => {{
   URL.revokeObjectURL(url);
 }});
 
+if (new URLSearchParams(window.location.search).get("embed") === "1") {{
+  document.body.classList.add("embed-mode");
+}}
 render();
 </script>
 </body>
@@ -526,8 +562,5 @@ render();
 
 
 def write_mcp_html_report(report: Union[MCPAuditReport, MCPFleetAuditReport], output_path: Union[str, Path]) -> Path:
-    """Write single-file interactive MCP HTML report as UTF-8 without BOM."""
-    out = Path(output_path)
-    out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(render_mcp_html_report(report), encoding="utf-8")
-    return out
+    """Atomically write single-file interactive MCP HTML report as UTF-8 without BOM."""
+    return atomic_write_text(output_path, render_mcp_html_report(report))

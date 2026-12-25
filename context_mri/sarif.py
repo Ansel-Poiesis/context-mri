@@ -12,13 +12,14 @@ import os
 from pathlib import Path
 from typing import Any, Optional, Union
 
+from .io_utils import atomic_write_text
 from .mcp_auditor import MCPAuditReport, MCPFleetAuditReport
 from .models import MRIScanReport
 
 SARIF_SCHEMA_URL = "https://json.schemastore.org/sarif-2.1.0.json"
 SARIF_VERSION = "2.1.0"
 TOOL_NAME = "ContextMRI"
-TOOL_VERSION = "3.0.0"
+TOOL_VERSION = "3.1.0"
 TOOL_INFO_URI = "https://github.com/Ansel-Poiesis/context-mri"
 
 TRACE_RULE_MAP: dict[str, dict[str, str]] = {
@@ -394,8 +395,5 @@ def mcp_audit_to_sarif(
 
 
 def write_sarif(payload: dict[str, Any], output_path: Union[str, Path]) -> Path:
-    """Write a SARIF 2.1.0 payload as UTF-8 JSON (no BOM)."""
-    out = Path(output_path)
-    out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    return out
+    """Atomically write a SARIF 2.1.0 payload as UTF-8 JSON (no BOM)."""
+    return atomic_write_text(output_path, json.dumps(payload, ensure_ascii=False, indent=2) + "\n")

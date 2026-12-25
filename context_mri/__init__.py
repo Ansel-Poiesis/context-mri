@@ -4,6 +4,7 @@ from .analyzer import analyze_blocks, analyze_trace
 from .cache_economics import compute_cache_economics
 from .diff import MCPDiffReport, TraceDiffReport, diff_mcp_audits, diff_traces, format_diff_markdown
 from .discover import DiscoveredSession, discover_local_sessions
+from .io_utils import atomic_write_text
 from .guard import (
     ContextGuard,
     GuardDecision,
@@ -87,6 +88,7 @@ __all__ = [
     "analyze_blocks",
     "analyze_trace",
     "apply_surgery",
+    "atomic_write_text",
     "audit_cached_schema_dir",
     "audit_live_http_mcp_server",
     "audit_live_stdio_mcp_server",
@@ -125,4 +127,4 @@ __all__ = [
     "write_sarif",
 ]
 
-__version__ = "3.0.0"
+__version__ = "3.1.0"

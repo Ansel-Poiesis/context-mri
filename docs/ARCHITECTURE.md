@@ -1,8 +1,8 @@
-# ContextMRI v3.0 架构设计文档
+# ContextMRI v3.1 架构设计文档
 
 ## 一、总体分层架构
 
-ContextMRI v3.0 由**离线诊断与 CI 门禁引擎**、**生产级运行时护盾与代理网关**、**本地零依赖交互驾驶舱**三层构成，全部纯 Python 零外部 CDN 与零代理侵入：
+ContextMRI v3.1 由**高性能离线诊断与 CI 门禁引擎**、**生产级运行时护盾与代理网关**、**本地零依赖交互驾驶舱**三层构成，全部纯 Python 零外部 CDN 与零代理侵入，全部落盘统一经 `io_utils.atomic_write_text`（`tmp + fsync + os.replace`）保证崩溃安全：
 
 ```mermaid
 flowchart LR
@@ -42,6 +42,8 @@ flowchart LR
 - **`DeferredMCPProxy` (`mcp_proxy.py`)**：零依赖 `stdio` JSON-RPC 2.0 代理网关，将 1..N 个下游 MCP 压缩为 2 个元工具（~237 tok/turn）。具备线程安全 `_write_lock`、后台 `stderr` 环形排空防管道死锁、每请求独立 `queue.Queue` + RPC 超时、多服同名防歧义校验、下游进程崩溃合并自重启（`auto_restart`）与线程安全运行统计（`runtime_stats()`）。
 - **`watcher.py`**：基于 `(mtime_ns, size)` 轮询的零代理实时监听面板。
 
-### 5. 本地零依赖交互驾驶舱（`server.py` -> `context-mri serve`）
+### 5. 本地零依赖交互驾驶舱与大轨迹极速引擎（`server.py`、`reporter.py`、`io_utils.py`）
 - 纯标准库 `ThreadingHTTPServer`，默认严格绑定 `127.0.0.1`，附加 `X-Content-Type-Options: nosniff`、`Referrer-Policy: no-referrer`、`X-Frame-Options: SAMEORIGIN`。
-- 会话路由使用不透明 ID 白名单（`demo` / `s_<sha1_10>`），杜绝任意路径穿越；上传体检接口强制 20 MB 体积上限。
+- 会话路由使用不透明 ID 白名单（`demo` / `s_<sha1_10>`），杜绝任意路径穿越；上传体检接口强制 20 MB 体积上限；内建 `(session_id, mtime_ns, size, redact, embed)` LRU 缓存 + 单飞锁（二次打开 `< 5 ms`），并集成 `Compare Diff` 与一键 SARIF 下载。
+- 面向 200 MB 级大轨迹采用二进制流式 JSONL 读取、C 级 `bytes.find()` base64 剥离、C 级 UTF-8 字节差值估算、手术矩阵无操作掩码别名与共享裁剪缓存，以及浏览器原生 `DecompressionStream("gzip")` 零依赖压缩嵌入。
+- 界面全面遵循浅/暗双主题（`oklch` + `prefers-color-scheme: dark`）、`:focus-visible`、`@media (hover: hover)`、窄屏整组换行、`?embed=1` 去双顶栏、手术台 `Ctrl+Z`/`Ctrl+Y` 撤销网与 `j`/`k` 键盘导航。

@@ -14,6 +14,7 @@ from rich.table import Table
 from .analyzer import analyze_trace
 from .diff import diff_mcp_audits, diff_traces, format_diff_markdown
 from .discover import discover_local_sessions
+from .io_utils import atomic_write_text
 from .mcp_auditor import (
     MCPAuditReport,
     MCPFleetAuditReport,
@@ -38,7 +39,7 @@ from .watcher import run_watch_loop
 
 app = typer.Typer(
     name="context-mri",
-    help="ContextMRI v3.0: Agent Context MRI, KV Cache Economics, Runtime Guard, Deferred MCP Proxy, Diff, SARIF & Local Cockpit.",
+    help="ContextMRI v3.1: Agent Context MRI, KV Cache Economics, Runtime Guard, Deferred MCP Proxy, Diff, SARIF & Local Cockpit.",
     add_completion=False,
     no_args_is_help=True,
 )
@@ -175,8 +176,7 @@ def cmd_replay(
     console.print(tbl)
 
     if json_out is not None:
-        json_out.parent.mkdir(parents=True, exist_ok=True)
-        json_out.write_text(json.dumps(ab.model_dump(mode="json"), ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        atomic_write_text(json_out, json.dumps(ab.model_dump(mode="json"), ensure_ascii=False, indent=2) + "\n")
         console.print(f"[cyan]A/B replay JSON written:[/] {json_out}")
 
 
@@ -219,12 +219,11 @@ def cmd_discover(
     console.print(tbl)
 
     if json_out is not None:
-        json_out.parent.mkdir(parents=True, exist_ok=True)
         rows = [s.model_dump(mode="json") for s in sessions]
         if redact:
             for r in rows:
                 r["path"] = redact_text(r["path"])[0]
-        json_out.write_text(json.dumps(rows, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        atomic_write_text(json_out, json.dumps(rows, ensure_ascii=False, indent=2) + "\n")
         console.print(f"[cyan]Discovery JSON written:[/] {json_out}")
 
 
@@ -342,8 +341,7 @@ def cmd_audit_mcp(
         written_m = export_deferred_manifest(result, manifest_out)
         console.print(f"[green]Deferred loading manifest written:[/] {written_m}")
     if json_out is not None:
-        json_out.parent.mkdir(parents=True, exist_ok=True)
-        json_out.write_text(json.dumps(result.model_dump(mode="json"), ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        atomic_write_text(json_out, json.dumps(result.model_dump(mode="json"), ensure_ascii=False, indent=2) + "\n")
         console.print(f"[cyan]MCP audit JSON written:[/] {json_out}")
     if sarif_out is not None:
         written_sarif = write_sarif(mcp_audit_to_sarif(result), sarif_out)
@@ -389,7 +387,7 @@ def cmd_demo(
     msg_path = export_messages_json(result, out_dir / "cleaned_messages.json", export_format="openai")
     anth_path = export_messages_json(result, out_dir / "cleaned_anthropic.json", export_format="anthropic")
     ab_path = out_dir / "ab_replay_report.json"
-    ab_path.write_text(json.dumps(ab.model_dump(mode="json"), ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    atomic_write_text(ab_path, json.dumps(ab.model_dump(mode="json"), ensure_ascii=False, indent=2) + "\n")
 
     console.print("")
     console.print(f"[bold green]Demo artifacts generated in:[/] {out_dir.resolve()}")
@@ -486,12 +484,10 @@ def cmd_diff(
             console.print(f"  [red]- {reason}[/red]")
 
     if json_out is not None:
-        json_out.parent.mkdir(parents=True, exist_ok=True)
-        json_out.write_text(json.dumps(result.model_dump(mode="json"), ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        atomic_write_text(json_out, json.dumps(result.model_dump(mode="json"), ensure_ascii=False, indent=2) + "\n")
         console.print(f"[cyan]Diff JSON written:[/] {json_out}")
     if markdown_out is not None:
-        markdown_out.parent.mkdir(parents=True, exist_ok=True)
-        markdown_out.write_text(format_diff_markdown(result), encoding="utf-8")
+        atomic_write_text(markdown_out, format_diff_markdown(result))
         console.print(f"[cyan]Diff Markdown written:[/] {markdown_out}")
 
     if fail_on_regression and result.verdict == "REGRESSION":

@@ -397,14 +397,37 @@ def build_block(
     )
 
 
-def finalize_blocks(blocks: list[ContextBlock], model_name: Optional[str] = None) -> list[ContextBlock]:
-    """Assign indices, pair tool_call metadata onto tool_results, estimate tokens, extract constraints."""
+def finalize_blocks(
+    blocks: list[ContextBlock],
+    model_name: Optional[str] = None,
+    *,
+    reuse_existing: bool = False,
+) -> list[ContextBlock]:
+    """Assign indices, pair tool_call metadata onto tool_results, estimate tokens, extract constraints.
+
+    When `reuse_existing=True` (used by `apply_surgery`), already-finalized untouched blocks skip
+    redundant regex/tokenization work and avoid allocating copies when their index is unchanged.
+    """
     call_meta: dict[str, tuple[Optional[str], Optional[str], Optional[str], Optional[ToolIntentLiteral]]] = {}
     finalized: list[ContextBlock] = []
 
     for idx, blk in enumerate(blocks):
         if blk.block_type == "tool_call" and blk.tool_call_id:
             call_meta[blk.tool_call_id] = (blk.tool_name, blk.tool_target, blk.tool_args_key, blk.tool_intent)
+
+        if (
+            reuse_existing
+            and blk.tokens > 0
+            and blk.char_count == len(blk.content)
+            and blk.metadata.get("surgery_origin") is None
+            and "_raw_payload_for_tokens" not in blk.metadata
+        ):
+            expected_id = f"blk_{idx:03d}"
+            if blk.index == idx and blk.block_id == expected_id:
+                finalized.append(blk)
+            else:
+                finalized.append(blk.model_copy(update={"block_id": expected_id, "index": idx}))
+            continue
 
         tool_name = blk.tool_name
         tool_target = blk.tool_target

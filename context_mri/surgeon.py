@@ -16,6 +16,7 @@ from typing import Any, Iterable, Literal, Optional
 from .adapters.base import finalize_blocks
 from .analyzer import analyze_blocks, compute_attention_slots
 from .cache_economics import compute_cache_economics
+from .io_utils import atomic_write_text
 from .models import (
     CacheModeLiteral,
     ContextBlock,
@@ -48,6 +49,7 @@ def trim_verbose_text(
     head_lines: int = 6,
     tail_lines: int = 5,
     max_salient_middle: int = 4,
+    orig_tokens: Optional[int] = None,
 ) -> tuple[str, int]:
     """Structurally trim an oversized tool output while preserving head, tail, and salient lines."""
     lines = text.splitlines()
@@ -57,9 +59,11 @@ def trim_verbose_text(
         head = text[:520]
         tail = text[-420:]
         omitted_chars = len(text) - len(head) - len(tail)
-        omitted_tok = estimate_tokens(text[520:-420], model=model_name)
+        orig_tok = orig_tokens if orig_tokens is not None and orig_tokens > 0 else estimate_tokens(text, model=model_name)
+        edge_tok = estimate_tokens(head + "\n" + tail, model=model_name)
+        omitted_tok = max(0, orig_tok - edge_tok)
         trimmed = f"{head}\n[... ContextMRI trimmed {omitted_chars} chars (~{omitted_tok} tokens) ...]\n{tail}"
-        saved = max(0, estimate_tokens(text, model=model_name) - estimate_tokens(trimmed, model=model_name))
+        saved = max(0, orig_tok - estimate_tokens(trimmed, model=model_name))
         return trimmed, saved
 
     head = lines[:head_lines]
@@ -78,9 +82,11 @@ def trim_verbose_text(
             if len(salient) >= max_salient_middle:
                 break
 
+    orig_tok = orig_tokens if orig_tokens is not None and orig_tokens > 0 else estimate_tokens(text, model=model_name)
+    kept_preview_tok = estimate_tokens("\n".join([*head, *salient, *tail]), model=model_name)
     omitted_count = max(0, len(middle) - len(salient))
-    omitted_tok = estimate_tokens("\n".join(middle), model=model_name) - estimate_tokens("\n".join(salient), model=model_name)
-    marker = f"[... ContextMRI trimmed {omitted_count} noisy lines (~{max(0, omitted_tok)} tokens) ...]"
+    omitted_tok = max(0, orig_tok - kept_preview_tok)
+    marker = f"[... ContextMRI trimmed {omitted_count} noisy lines (~{omitted_tok} tokens) ...]"
 
     pieces = [*head, marker]
     if salient:
@@ -89,7 +95,6 @@ def trim_verbose_text(
     pieces.extend(tail)
     trimmed = "\n".join(pieces)
 
-    orig_tok = estimate_tokens(text, model=model_name)
     new_tok = estimate_tokens(trimmed, model=model_name)
     if new_tok >= orig_tok * 0.78:
         return text, 0
@@ -356,6 +361,8 @@ def apply_surgery(
     projected_turns: Optional[int] = None,
     cache_mode: CacheModeLiteral = "standard",
     assumed_cache_hit_rate: Optional[float] = None,
+    _trim_cache: Optional[dict[int, tuple[str, int]]] = None,
+    skip_messages: bool = False,
 ) -> SurgeryResult:
     """Apply a chosen subset of the 4 surgical operations and quantify exact token + KV cache gains."""
     if actions is None:
@@ -471,7 +478,14 @@ def apply_surgery(
                 new_raw_blocks.append(spiral_first_to_digest[b.index])
             continue
         if b.index in verbose_target_indices:
-            trimmed_text, saved_tok = trim_verbose_text(b.content, model_name=model_name)
+            if _trim_cache is not None and b.index in _trim_cache:
+                trimmed_text, saved_tok = _trim_cache[b.index]
+            else:
+                trimmed_text, saved_tok = trim_verbose_text(
+                    b.content, model_name=model_name, orig_tokens=b.tokens
+                )
+                if _trim_cache is not None:
+                    _trim_cache[b.index] = (trimmed_text, saved_tok)
             if saved_tok > 0:
                 dispositions[b.index] = "trimmed"
                 trimmed_count += 1
@@ -479,12 +493,14 @@ def apply_surgery(
                     b.model_copy(
                         update={
                             "content": trimmed_text,
+                            "tokens": max(1, b.tokens - saved_tok),
+                            "char_count": len(trimmed_text),
                             "metadata": {**b.metadata, "surgery_origin": "trim_verbose_tool_outputs"},
                         }
                     )
                 )
                 continue
-        new_raw_blocks.append(b.model_copy())
+        new_raw_blocks.append(b)
 
     if trimmed_count:
         action_notes.append(f"首尾保真裁剪冗长工具日志 {trimmed_count} 个块。")
@@ -546,7 +562,7 @@ def apply_surgery(
                 f"将 {len(buried_constraints)} 条中段深埋禁令双端锚定至首部系统槽与尾部近因区。"
             )
 
-    cleaned_blocks = finalize_blocks(new_raw_blocks, model_name=model_name)
+    cleaned_blocks = finalize_blocks(new_raw_blocks, model_name=model_name, reuse_existing=True)
     if buried_constraints and cleaned_blocks:
         edge_indices = [len(cleaned_blocks) - 1]
         if primacy_mutated:
@@ -568,7 +584,7 @@ def apply_surgery(
         source_format=report.source_format,
         model_name=model_name,
     )
-    cleaned_slots = compute_attention_slots(post_report.blocks)
+    cleaned_slots = post_report.attention_slots
 
     orig_tokens = report.total_tokens
     cleaned_tokens = post_report.total_tokens
@@ -586,10 +602,14 @@ def apply_surgery(
     density_after = post_report.effective_signal_density
     density_gain_pp = round((density_after - density_before) * 100.0, 2)
 
-    cleaned_messages, stubbed_dangling = blocks_to_openai_messages(
-        post_report.blocks,
-        repair_dangling_calls=True,
-    )
+    if skip_messages:
+        cleaned_messages: list[dict[str, Any]] = []
+        stubbed_dangling = 0
+    else:
+        cleaned_messages, stubbed_dangling = blocks_to_openai_messages(
+            post_report.blocks,
+            repair_dangling_calls=True,
+        )
     excised_dangling = sum(
         1
         for i in excised_indices
@@ -644,13 +664,37 @@ def build_surgery_matrix(
     report: MRIScanReport,
     *,
     cache_mode: CacheModeLiteral = "standard",
+    _trim_cache: Optional[dict[int, tuple[str, int]]] = None,
+    skip_messages: bool = False,
 ) -> dict[str, SurgeryResult]:
-    """Precompute exact SurgeryResult for all 2^4 = 16 binary toggle combinations."""
+    """Precompute exact SurgeryResult for all 2^4 = 16 binary toggle combinations with shared trim cache & no-op aliasing."""
+    shared_cache: dict[int, tuple[str, int]] = _trim_cache if _trim_cache is not None else {}
+    present_types = {f.pathology_type for f in report.findings}
+    active_flags = (
+        bool(present_types & {"stale_tool_bloat", "dangling_tool_call"}),
+        "retry_spiral" in present_types,
+        "buried_constraint" in present_types,
+        "verbose_tool_output" in present_types,
+    )
+    computed_by_eff: dict[tuple[bool, ...], SurgeryResult] = {}
     matrix: dict[str, SurgeryResult] = {}
     for mask in range(16):
         bits = f"{mask:04b}"
         chosen = [ALL_SURGERY_ACTIONS[i] for i in range(4) if bits[i] == "1"]
-        matrix[bits] = apply_surgery(report, chosen, cache_mode=cache_mode)
+        eff_key = tuple(bits[i] == "1" and active_flags[i] for i in range(4))
+        base_res = computed_by_eff.get(eff_key)
+        if base_res is None:
+            base_res = apply_surgery(
+                report,
+                chosen,
+                cache_mode=cache_mode,
+                _trim_cache=shared_cache,
+                skip_messages=skip_messages,
+            )
+            computed_by_eff[eff_key] = base_res
+            matrix[bits] = base_res
+        else:
+            matrix[bits] = base_res.model_copy(update={"applied_actions": chosen})
     return matrix
 
 
@@ -711,9 +755,6 @@ def export_messages_json(
     *,
     export_format: ExportFormatLiteral = "openai",
 ) -> Path:
-    """Write sanitized replay-ready JSON payload (OpenAI / Anthropic / Responses) as UTF-8 without BOM."""
-    out = Path(output_path)
-    out.parent.mkdir(parents=True, exist_ok=True)
+    """Atomically write sanitized replay-ready JSON payload (OpenAI / Anthropic / Responses) as UTF-8 without BOM."""
     payload = build_export_payload(result, export_format=export_format)
-    out.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    return out
+    return atomic_write_text(output_path, json.dumps(payload, ensure_ascii=False, indent=2) + "\n")

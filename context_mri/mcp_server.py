@@ -13,7 +13,7 @@ from .replay import run_ab_replay
 from .surgeon import ALL_SURGERY_ACTIONS, apply_surgery
 
 SERVER_NAME = "context-mri"
-SERVER_VERSION = "3.0.0"
+SERVER_VERSION = "3.1.0"
 PROTOCOL_VERSION = "2024-11-05"
 
 # Deliberately ultra-compact, collision-free schemas (self-audited to 100/100 by ContextMRI)
