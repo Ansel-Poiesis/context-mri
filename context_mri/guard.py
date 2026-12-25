@@ -8,9 +8,10 @@ or window utilization crosses the emergency budget threshold.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import time
-from typing import Any, Literal, Optional
+from typing import Any, Callable, Literal, Optional
 
 from pydantic import BaseModel, Field
 
@@ -257,6 +258,25 @@ class ContextGuard:
         anth = blocks_to_anthropic_payload(cleaned_blocks, model_name=active_model)
         return {"system": anth["system"], "messages": anth["messages"]}, decision
 
+    async def optimize_openai_async(
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        model: Optional[str] = None,
+    ) -> tuple[list[dict[str, Any]], GuardDecision]:
+        """Async non-blocking wrapper around `optimize_openai` via `asyncio.to_thread`."""
+        return await asyncio.to_thread(self.optimize_openai, messages, model=model)
+
+    async def optimize_anthropic_async(
+        self,
+        *,
+        messages: list[dict[str, Any]],
+        system: Any = None,
+        model: Optional[str] = None,
+    ) -> tuple[dict[str, Any], GuardDecision]:
+        """Async non-blocking wrapper around `optimize_anthropic` via `asyncio.to_thread`."""
+        return await asyncio.to_thread(self.optimize_anthropic, messages=messages, system=system, model=model)
+
     def stats(self) -> dict[str, Any]:
         """Aggregate runtime guard metrics across all intercepted turns."""
         return {
@@ -347,3 +367,166 @@ def wrap_openai_client(client: Any, guard: Optional[ContextGuard] = None, **guar
 def wrap_anthropic_client(client: Any, guard: Optional[ContextGuard] = None, **guard_kwargs: Any) -> GuardedAnthropicClient:
     """Wrap any Anthropic-compatible client with automatic pre-flight ContextGuard protection."""
     return GuardedAnthropicClient(client, guard or ContextGuard(**guard_kwargs))
+
+
+class _GuardedAsyncOpenAICompletions:
+    def __init__(self, inner: Any, guard: ContextGuard) -> None:
+        self._inner = inner
+        self._guard = guard
+
+    async def create(self, *args: Any, **kwargs: Any) -> Any:
+        if "messages" in kwargs and isinstance(kwargs["messages"], list):
+            opt_msgs, _ = await self._guard.optimize_openai_async(kwargs["messages"], model=kwargs.get("model"))
+            kwargs = {**kwargs, "messages": opt_msgs}
+        return await self._inner.create(*args, **kwargs)
+
+    def __getattr__(self, item: str) -> Any:
+        return getattr(self._inner, item)
+
+
+class _GuardedAsyncOpenAIChat:
+    def __init__(self, inner: Any, guard: ContextGuard) -> None:
+        self._inner = inner
+        self.completions = _GuardedAsyncOpenAICompletions(inner.completions, guard)
+
+    def __getattr__(self, item: str) -> Any:
+        return getattr(self._inner, item)
+
+
+class GuardedAsyncOpenAIClient:
+    """Drop-in async wrapper around `openai.AsyncOpenAI` attaching `ContextGuard` to `chat.completions.create`."""
+
+    def __init__(self, client: Any, guard: ContextGuard) -> None:
+        self._client = client
+        self.guard = guard
+        self.chat = _GuardedAsyncOpenAIChat(client.chat, guard)
+
+    def __getattr__(self, item: str) -> Any:
+        return getattr(self._client, item)
+
+
+class _GuardedAsyncAnthropicMessages:
+    def __init__(self, inner: Any, guard: ContextGuard) -> None:
+        self._inner = inner
+        self._guard = guard
+
+    async def create(self, *args: Any, **kwargs: Any) -> Any:
+        if "messages" in kwargs and isinstance(kwargs["messages"], list):
+            opt, _ = await self._guard.optimize_anthropic_async(
+                messages=kwargs["messages"],
+                system=kwargs.get("system"),
+                model=kwargs.get("model"),
+            )
+            kwargs = {**kwargs, "messages": opt["messages"]}
+            if "system" in opt and opt["system"]:
+                kwargs["system"] = opt["system"]
+        return await self._inner.create(*args, **kwargs)
+
+    def __getattr__(self, item: str) -> Any:
+        return getattr(self._inner, item)
+
+
+class GuardedAsyncAnthropicClient:
+    """Drop-in async wrapper around `anthropic.AsyncAnthropic` attaching `ContextGuard` to `messages.create`."""
+
+    def __init__(self, client: Any, guard: ContextGuard) -> None:
+        self._client = client
+        self.guard = guard
+        self.messages = _GuardedAsyncAnthropicMessages(client.messages, guard)
+
+    def __getattr__(self, item: str) -> Any:
+        return getattr(self._client, item)
+
+
+def wrap_async_openai_client(
+    client: Any,
+    guard: Optional[ContextGuard] = None,
+    **guard_kwargs: Any,
+) -> GuardedAsyncOpenAIClient:
+    """Wrap an `openai.AsyncOpenAI`-compatible client with non-blocking pre-flight ContextGuard."""
+    return GuardedAsyncOpenAIClient(client, guard or ContextGuard(**guard_kwargs))
+
+
+def wrap_async_anthropic_client(
+    client: Any,
+    guard: Optional[ContextGuard] = None,
+    **guard_kwargs: Any,
+) -> GuardedAsyncAnthropicClient:
+    """Wrap an `anthropic.AsyncAnthropic`-compatible client with non-blocking pre-flight ContextGuard."""
+    return GuardedAsyncAnthropicClient(client, guard or ContextGuard(**guard_kwargs))
+
+
+def _coerce_langgraph_message(msg: Any) -> dict[str, Any]:
+    """Convert either a plain dict or a LangChain BaseMessage-like object into an OpenAI message dict."""
+    if isinstance(msg, dict):
+        return dict(msg)
+    role_map = {
+        "human": "user",
+        "user": "user",
+        "ai": "assistant",
+        "assistant": "assistant",
+        "system": "system",
+        "tool": "tool",
+        "function": "tool",
+    }
+    raw_type = str(getattr(msg, "type", "") or getattr(msg, "role", "user")).lower()
+    role = role_map.get(raw_type, "user")
+    out: dict[str, Any] = {"role": role, "content": getattr(msg, "content", "")}
+    tool_calls = getattr(msg, "tool_calls", None)
+    if tool_calls and role == "assistant":
+        normalized_calls: list[dict[str, Any]] = []
+        for idx, tc in enumerate(tool_calls):
+            if isinstance(tc, dict):
+                tc_id = str(tc.get("id") or f"lg_call_{idx}")
+                if "function" in tc and isinstance(tc["function"], dict):
+                    normalized_calls.append(
+                        {
+                            "id": tc_id,
+                            "type": "function",
+                            "function": tc["function"],
+                        }
+                    )
+                else:
+                    args = tc.get("args", {})
+                    arg_str = args if isinstance(args, str) else json.dumps(args, ensure_ascii=False)
+                    normalized_calls.append(
+                        {
+                            "id": tc_id,
+                            "type": "function",
+                            "function": {"name": str(tc.get("name") or "tool"), "arguments": arg_str},
+                        }
+                    )
+        if normalized_calls:
+            out["tool_calls"] = normalized_calls
+    tc_id = getattr(msg, "tool_call_id", None)
+    if tc_id and role == "tool":
+        out["tool_call_id"] = str(tc_id)
+    name = getattr(msg, "name", None)
+    if name:
+        out["name"] = str(name)
+    return out
+
+
+def make_langgraph_context_guard_node(
+    guard: Optional[ContextGuard] = None,
+    *,
+    messages_key: str = "messages",
+    decision_key: str = "context_mri_decision",
+    **guard_kwargs: Any,
+) -> Callable[[dict[str, Any]], dict[str, Any]]:
+    """Build a drop-in LangGraph StateGraph node that optimizes `state[messages_key]` pre-LLM."""
+    active_guard = guard or ContextGuard(**guard_kwargs)
+
+    def context_guard_node(state: dict[str, Any]) -> dict[str, Any]:
+        raw_msgs = state.get(messages_key) or []
+        if not isinstance(raw_msgs, list) or not raw_msgs:
+            return {decision_key: {"decision": "PASS_THROUGH", "reason": "Empty message state."}}
+        normalized = [_coerce_langgraph_message(m) for m in raw_msgs]
+        model_hint = state.get("model") if isinstance(state.get("model"), str) else None
+        optimized, decision = active_guard.optimize_openai(normalized, model=model_hint)
+        return {
+            messages_key: optimized,
+            decision_key: decision.model_dump(mode="json"),
+        }
+
+    return context_guard_node

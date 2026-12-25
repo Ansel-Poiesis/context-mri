@@ -1,4 +1,4 @@
-"""Typer CLI entrypoint for ContextMRI v2.5 (`scan`, `surgery`, `replay`, `discover`, `watch`, `audit-mcp`, `mcp-proxy`, `demo`, `mcp`)."""
+"""Typer CLI entrypoint for ContextMRI v3.0 (`scan`, `surgery`, `replay`, `diff`, `discover`, `watch`, `serve`, `audit-mcp`, `mcp-proxy`, `demo`, `mcp`)."""
 
 from __future__ import annotations
 
@@ -12,6 +12,7 @@ from rich.panel import Panel
 from rich.table import Table
 
 from .analyzer import analyze_trace
+from .diff import diff_mcp_audits, diff_traces, format_diff_markdown
 from .discover import discover_local_sessions
 from .mcp_auditor import (
     MCPAuditReport,
@@ -30,12 +31,14 @@ from .mcp_server import serve_stdio
 from .redactor import redact_messages, redact_report, redact_text
 from .replay import run_ab_replay
 from .reporter import export_report_json, render_terminal_report, write_html_report
+from .sarif import mcp_audit_to_sarif, report_to_sarif, write_sarif
+from .server import run_cockpit_server
 from .surgeon import ALL_SURGERY_ACTIONS, apply_surgery, export_messages_json
 from .watcher import run_watch_loop
 
 app = typer.Typer(
     name="context-mri",
-    help="ContextMRI v2.5: Agent Context MRI, KV Cache Economics, Runtime Guard, Deferred MCP Proxy & Live Watch.",
+    help="ContextMRI v3.0: Agent Context MRI, KV Cache Economics, Runtime Guard, Deferred MCP Proxy, Diff, SARIF & Local Cockpit.",
     add_completion=False,
     no_args_is_help=True,
 )
@@ -64,12 +67,13 @@ def _parse_actions(actions_csv: Optional[str]) -> list[str]:
 @app.command("scan")
 def cmd_scan(
     trace_path: Path = typer.Argument(..., exists=True, readable=True, help="Path to agent JSON/JSONL trace file."),
-    fmt: str = typer.Option("auto", "--format", "-f", help="Trace format: auto|openai|anthropic|claude|codex|langgraph."),
+    fmt: str = typer.Option("auto", "--format", "-f", help="Trace format: auto|openai|anthropic|claude|codex|gemini|langgraph|otel|langfuse."),
     model: Optional[str] = typer.Option(None, "--model", "-m", help="Override pricing/context-limit model name."),
     redact: bool = typer.Option(False, "--redact", help="Scrub API keys, emails, phones, and local user paths before export."),
     fail_below: Optional[int] = typer.Option(None, "--fail-below", help="CI gate: exit with code 2 if health_score < threshold."),
     html_out: Optional[Path] = typer.Option(None, "--html", help="Write interactive single-file HTML MRI simulator."),
     json_out: Optional[Path] = typer.Option(None, "--json", help="Write machine-readable JSON scan report."),
+    sarif_out: Optional[Path] = typer.Option(None, "--sarif", help="Write SARIF 2.1.0 JSON for GitHub Code Scanning."),
 ) -> None:
     """Run a full ContextMRI pathology scan on an agent session trace."""
     console = Console()
@@ -85,6 +89,9 @@ def cmd_scan(
     if json_out is not None:
         written = export_report_json(report, json_out)
         console.print(f"[cyan]JSON scan report written:[/] {written}")
+    if sarif_out is not None:
+        written = write_sarif(report_to_sarif(report), sarif_out)
+        console.print(f"[cyan]SARIF 2.1.0 report written:[/] {written}")
 
     if fail_below is not None and report.health_score < fail_below:
         console.print(f"[bold red]CI Gate FAILED:[/] health_score={report.health_score} < --fail-below={fail_below}")
@@ -232,6 +239,7 @@ def cmd_audit_mcp(
     html_out: Optional[Path] = typer.Option(None, "--html", help="Write dedicated interactive single-file MCP HTML audit report."),
     manifest_out: Optional[Path] = typer.Option(None, "--export-manifest", help="Write ready-to-use deferred_manifest.json."),
     json_out: Optional[Path] = typer.Option(None, "--json", help="Optional output path for MCP audit JSON."),
+    sarif_out: Optional[Path] = typer.Option(None, "--sarif", help="Write SARIF 2.1.0 JSON for GitHub Code Scanning."),
     max_schema_tokens: Optional[int] = typer.Option(None, "--max-schema-tokens", help="CI gate: fail (exit 2) if total schema tokens exceed limit."),
     max_collisions: Optional[int] = typer.Option(None, "--max-collisions", help="CI gate: fail (exit 2) if semantic collisions exceed limit."),
     min_health: Optional[int] = typer.Option(None, "--min-health", help="CI gate: fail (exit 2) if health score is below limit."),
@@ -337,6 +345,9 @@ def cmd_audit_mcp(
         json_out.parent.mkdir(parents=True, exist_ok=True)
         json_out.write_text(json.dumps(result.model_dump(mode="json"), ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         console.print(f"[cyan]MCP audit JSON written:[/] {json_out}")
+    if sarif_out is not None:
+        written_sarif = write_sarif(mcp_audit_to_sarif(result), sarif_out)
+        console.print(f"[cyan]MCP SARIF 2.1.0 report written:[/] {written_sarif}")
 
     if any(x is not None for x in (max_schema_tokens, max_collisions, min_health, max_unbounded)):
         gate = evaluate_mcp_ci_gate(
@@ -439,6 +450,71 @@ def cmd_mcp_proxy(
         eager_tools=eager_list,
         max_output_tokens=max_output_tokens,
         model_name=model,
+    )
+
+
+@app.command("diff")
+def cmd_diff(
+    baseline: Path = typer.Argument(..., exists=True, readable=True, help="Baseline trace file or MCP tools JSON."),
+    candidate: Path = typer.Argument(..., exists=True, readable=True, help="Candidate trace file or MCP tools JSON."),
+    mcp: bool = typer.Option(False, "--mcp", help="Diff two MCP tools/list JSON snapshots instead of agent traces."),
+    model: Optional[str] = typer.Option(None, "--model", "-m", help="Override pricing model name."),
+    fail_on_regression: bool = typer.Option(False, "--fail-on-regression", help="CI gate: exit with code 2 on detected regression."),
+    json_out: Optional[Path] = typer.Option(None, "--json", help="Write structured diff JSON."),
+    markdown_out: Optional[Path] = typer.Option(None, "--markdown", help="Write Markdown PR comment summary."),
+) -> None:
+    """Compare two agent traces or two MCP tool catalogs to catch context/schema regressions in CI."""
+    console = Console()
+    if mcp:
+        m_name = model or "claude-sonnet-4-5"
+        raw_b = json.loads(baseline.read_text(encoding="utf-8-sig"))
+        raw_c = json.loads(candidate.read_text(encoding="utf-8-sig"))
+        tools_b = raw_b if isinstance(raw_b, list) else (raw_b.get("tools") or [])
+        tools_c = raw_c if isinstance(raw_c, list) else (raw_c.get("tools") or [])
+        rep_b = audit_mcp_tool_definitions(tools_b, server_name=baseline.stem, model_name=m_name)
+        rep_c = audit_mcp_tool_definitions(tools_c, server_name=candidate.stem, model_name=m_name)
+        result = diff_mcp_audits(rep_b, rep_c)
+    else:
+        rep_b = analyze_trace(baseline, model_override=model)
+        rep_c = analyze_trace(candidate, model_override=model)
+        result = diff_traces(rep_b, rep_c)
+
+    style = "bold red" if result.verdict == "REGRESSION" else ("bold green" if result.verdict == "IMPROVED" else "cyan")
+    console.print(Panel(f"[{style}]{result.summary}[/{style}]", title="ContextMRI Regression Diff", border_style="cyan"))
+    if result.regression_reasons:
+        for reason in result.regression_reasons:
+            console.print(f"  [red]- {reason}[/red]")
+
+    if json_out is not None:
+        json_out.parent.mkdir(parents=True, exist_ok=True)
+        json_out.write_text(json.dumps(result.model_dump(mode="json"), ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        console.print(f"[cyan]Diff JSON written:[/] {json_out}")
+    if markdown_out is not None:
+        markdown_out.parent.mkdir(parents=True, exist_ok=True)
+        markdown_out.write_text(format_diff_markdown(result), encoding="utf-8")
+        console.print(f"[cyan]Diff Markdown written:[/] {markdown_out}")
+
+    if fail_on_regression and result.verdict == "REGRESSION":
+        raise typer.Exit(code=result.exit_code)
+
+
+@app.command("serve")
+def cmd_serve(
+    host: str = typer.Option("127.0.0.1", "--host", help="Bind address (strictly loopback 127.0.0.1 by default)."),
+    port: int = typer.Option(8787, "--port", "-p", help="Local HTTP port."),
+    extra_dir: Optional[list[Path]] = typer.Option(None, "--dir", help="Additional trace directory to browse."),
+    model: str = typer.Option("claude-sonnet-4-5", "--model", "-m", help="Default pricing model."),
+    redact: bool = typer.Option(False, "--redact", help="Automatically redact secrets/PII in rendered cockpit views."),
+    no_browser: bool = typer.Option(False, "--no-browser", help="Do not auto-open the system web browser."),
+) -> None:
+    """Launch the zero-dependency local ContextMRI Web Cockpit (Sessions, MCP Fleet, Upload Inspector)."""
+    run_cockpit_server(
+        host=host,
+        port=port,
+        extra_dirs=extra_dir,
+        model_name=model,
+        redact=redact,
+        open_browser=not no_browser,
     )
 
 

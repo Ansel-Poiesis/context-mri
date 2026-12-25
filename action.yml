@@ -1,5 +1,5 @@
-name: "ContextMRI MCP Schema CI Gate"
-description: "Audit MCP server tool schemas for token tax, missing pagination caps, and semantic collisions in CI."
+name: "ContextMRI MCP Schema & Trace CI Gate"
+description: "Audit MCP server tool schemas for token tax, collisions, pagination caps, regression diffs, and SARIF 2.1.0 Code Scanning."
 inputs:
   tools-json:
     description: "Path to a static MCP tools/list JSON file."
@@ -11,6 +11,10 @@ inputs:
     default: ""
   stdio-command:
     description: "Live stdio MCP server command (space-separated)."
+    required: false
+    default: ""
+  diff-baseline:
+    description: "Optional baseline MCP tools/list JSON to diff against tools-json with --fail-on-regression."
     required: false
     default: ""
   max-schema-tokens:
@@ -27,6 +31,10 @@ inputs:
     default: "80"
   html-out:
     description: "Optional path to write the interactive single-file HTML MCP report."
+    required: false
+    default: ""
+  sarif-out:
+    description: "Optional path to write a SARIF 2.1.0 report for github/codeql-action/upload-sarif."
     required: false
     default: ""
 
@@ -47,6 +55,9 @@ runs:
         if [[ -n "${{ inputs.html-out }}" ]]; then
           ARGS+=("--html" "${{ inputs.html-out }}")
         fi
+        if [[ -n "${{ inputs.sarif-out }}" ]]; then
+          ARGS+=("--sarif" "${{ inputs.sarif-out }}")
+        fi
         if [[ -n "${{ inputs.tools-json }}" ]]; then
           python -B -X utf8 -m context_mri audit-mcp --tools-json "${{ inputs.tools-json }}" "${ARGS[@]}"
         elif [[ -n "${{ inputs.schema-dir }}" ]]; then
@@ -56,4 +67,7 @@ runs:
         else
           echo "Provide one of: tools-json, schema-dir, or stdio-command"
           exit 1
+        fi
+        if [[ -n "${{ inputs.diff-baseline }}" && -n "${{ inputs.tools-json }}" ]]; then
+          python -B -X utf8 -m context_mri diff "${{ inputs.diff-baseline }}" "${{ inputs.tools-json }}" --mcp --fail-on-regression
         fi

@@ -32,8 +32,27 @@ _STOPWORDS = frozenset(
     }
 )
 _LIST_TOOL_HINTS = ("list", "search", "scan", "query", "get_all", "fetch", "find", "browse", "explore")
-_LIMIT_PARAM_HINTS = ("limit", "max_", "top_k", "page_size", "count", "max", "per_page", "size", "window")
+_LIMIT_EXACT_TOKENS = frozenset(
+    {"limit", "max", "top", "topk", "count", "size", "window", "pagesize", "perpage", "first", "last", "take"}
+)
 _CORE_EAGER_HINTS = ("search", "status", "whoami", "help", "read", "get", "list")
+_CAMEL_SPLIT_RE = re.compile(r"[A-Z]?[a-z0-9]+|[A-Z]+(?=[A-Z]|$)")
+
+
+def _is_pagination_param(param_name: str) -> bool:
+    """Match genuine pagination/limit parameter names without false positives like `account_id` or `country`."""
+    raw = str(param_name or "").strip()
+    if not raw:
+        return False
+    low = raw.lower()
+    if low in {
+        "page_size", "pagesize", "per_page", "perpage", "top_k", "topk",
+        "max_results", "maxresults", "max_items", "maxitems",
+        "max_rows", "maxrows", "max_tokens", "maxtokens", "max_findings",
+    }:
+        return True
+    parts = [p.lower() for seg in raw.split("_") for p in _CAMEL_SPLIT_RE.findall(seg) if p]
+    return any(tok in _LIMIT_EXACT_TOKENS for tok in parts)
 
 # Fixed schema overhead for a lightweight JIT `tool_search` meta-tool
 META_SEARCH_TOOL_TOKENS = 180
@@ -391,10 +410,10 @@ def audit_mcp_tool_definitions(
 
         props = input_schema.get("properties") or {}
         req = input_schema.get("required") or []
-        prop_names = [str(k).lower() for k in props.keys()]
+        prop_names = [str(k) for k in props.keys()]
         depth = _json_depth(input_schema)
 
-        has_cap = any(any(h in pn for h in _LIMIT_PARAM_HINTS) for pn in prop_names)
+        has_cap = any(_is_pagination_param(pn) for pn in prop_names)
         is_listy = any(h in name.lower() for h in _LIST_TOOL_HINTS)
 
         warnings: list[str] = []
@@ -779,6 +798,16 @@ def build_fleet_report(
     cross_collisions: list[MCPToolCollision] = []
     if all_tagged_tools:
         cross_collisions = _detect_collisions(all_tagged_tools, threshold=0.45, cross_server_only=True)
+    elif len(servers_sorted) >= 2:
+        synthesized: list[tuple[str, dict[str, Any]]] = [
+            (
+                srv.server_name,
+                {"name": m.name, "description": m.description_excerpt, "inputSchema": {"type": "object", "properties": {}}},
+            )
+            for srv in servers_sorted
+            for m in srv.tools
+        ]
+        cross_collisions = _detect_collisions(synthesized, threshold=0.45, cross_server_only=True)
 
     # Overall fleet health
     if not servers_sorted:

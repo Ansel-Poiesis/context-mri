@@ -1,61 +1,47 @@
-# ContextMRI v2.0 架构设计文档
+# ContextMRI v3.0 架构设计文档
 
 ## 一、总体分层架构
 
-ContextMRI v2.0 由两条互为闭环的纯离线确定性引擎组成：
-
-1. **会话上下文 MRI 与 KV 缓存手术引擎**：`Discover/Ingest -> Tokenize & Telemetry -> Diagnose -> Operate (Standard / Cache-Safe) -> Protocol Verify & Slim HTML`
-2. **MCP Schema 上下文税与碰撞审计引擎**：`Discover / Stdio / HTTP Probe -> Schema Anatomy -> TF-IDF Cross-Server Collision -> Deferred Planner -> CI Gate & MCP HTML`
+ContextMRI v3.0 由**离线诊断与 CI 门禁引擎**、**生产级运行时护盾与代理网关**、**本地零依赖交互驾驶舱**三层构成，全部纯 Python 零外部 CDN 与零代理侵入：
 
 ```mermaid
 flowchart LR
-    A["本地/真实轨迹<br/>Codex CLI / Claude Code<br/>OpenAI / LangGraph"] --> B["Adapters + Shell 意图分类<br/>流式去重 + 真值 Telemetry<br/>+ exec/Bash 只读识别"]
+    A["五大生态轨迹<br/>OpenAI / Codex / Claude Code<br/>Gemini / LangGraph / OTel GenAI"] --> B["Adapters + Shell 意图分类<br/>流式去重 + 真值 Telemetry<br/>+ OTLP/Langfuse 归一化"]
     B --> C["Analyzer 病理引擎<br/>长度校准 U 型风险曲线<br/>过期读取 / 死循环 / 悬挂调用"]
     C --> D["Surgeon + KV Cache Economics<br/>Standard vs Cache-Safe<br/>回本轮数与 CACHE_TRAP 预警"]
-    D --> E["Multi-Protocol Export & Replay<br/>OpenAI / Anthropic / Responses<br/>协议不变量 + 结构化断言"]
-    D --> F["Slim 单文件交互 HTML<br/>KV 缓存面板 + 16态双模式矩阵"]
+    D --> E["Multi-Protocol Export & Replay<br/>OpenAI / Anthropic / Responses<br/>三协议硬不变量 + 结构化断言"]
+    D --> F["Diff / SARIF 2.1.0 / Local Cockpit<br/>回归门禁 + GitHub Code Scanning<br/>+ 127.0.0.1 实时 Web 驾驶舱"]
 
     M1["MCP 源<br/>--discover / stdio / HTTP"] --> M2["MCP Fleet Auditor<br/>Token 税 + TF-IDF 跨服碰撞<br/>+ Deferred Loading 规划"]
-    M2 --> M3["MCP HTML 体检台<br/>deferred_manifest.json<br/>GitHub Action CI Gate"]
+    M2 --> M3["MCP HTML / SARIF / Diff<br/>deferred_manifest.json<br/>GitHub Action CI Gate"]
+    M1 --> P1["DeferredMCPProxy (mcp-proxy)<br/>2 元工具 / 并发写锁 / 崩溃自重启<br/>+ 超大回执限流护盾"]
 ```
 
 ---
 
-## 二、v2.0 核心子系统设计
+## 二、核心子系统设计
 
-### 1. 真机轨迹适配与命令意图分类（`context_mri/adapters/` & `discover.py`）
-- **真值遥测提取**：直接解析 Codex CLI 的 `token_usage_record` / `event_msg/token_count` 与 Claude Code 的 `message.usage`，捕获真实 `input_tokens`、`cached_input_tokens`、`cache_write_input_tokens`、`observed_cache_hit_rate`、`actual_input_cost_usd` 与内嵌 `additional_tools` 体积。
-- **Shell 只读意图分类器（`classify_shell_command`）**：解析 Codex `exec` 与 Claude Code `Bash` 命令，区分只读查看（`cat`/`head`/`tail`/`sed -n`/`Get-Content`）、只读检索（`rg`/`grep`/`git diff`）与写入修改（`>`/`rm`/`apply_patch`/`Set-Content`），使真实编码会话的重复文件读取与修改后过期快照也能被准确捕获。
-- **悬挂调用检测（`dangling_tool_call`）**：检测中断/崩溃会话中缺少 `tool_result` 的 `tool_call`，防止下游重放触发 HTTP 400。
-- **本地发现（`discover.py`）**：秒级扫描 `~/.codex/sessions` 与 `~/.claude/projects`，支持按体积/时间排序及 `--deep N` 深度健康排序。
+### 1. 五大生态轨迹适配与命令意图分类（`context_mri/adapters/` & `discover.py`）
+- **OpenAI / Codex CLI (`openai_trace.py`)**：解析 Chat Completions、Responses API 与真实 Codex CLI（`token_usage_record`、`additional_tools`、`agent_message`、`exec` 命令读写分类）。
+- **Anthropic / Claude Code (`anthropic_jsonl.py`)**：流式 `message.id` 去重、`message.usage`（含 `cache_read_input_tokens` / `cache_creation_input_tokens`）提取与 `Bash` 命令意图识别。
+- **Google Gemini / Vertex AI (`gemini_trace.py`)**：支持 `contents[]`、`systemInstruction`、`thought` 思考块、`functionCall` / `functionResponse` 顺序队列配对与 `usageMetadata`（含 `cachedContentTokenCount`）。
+- **LangGraph / LangChain (`langgraph_trace.py`)**：支持 checkpoint 快照与事件流。
+- **OpenTelemetry GenAI / Langfuse / Phoenix (`otel_genai.py`)**：支持 OTLP `resourceSpans`、扁平 `spans`、Langfuse `observations`、`gen_ai.prompt.<n>.*` 索引属性、Span `events` 以及 `gen_ai.usage.cache_read.input_tokens` 遥测。
 
-### 2. KV Prompt Cache 经济学引擎（`context_mri/cache_economics.py`）
-- 维护 4 档定价（`input`、`cache_read`、`cache_write`、`output`），准确区分 Anthropic（`1.25x` 写缓存、`0.10x` 读缓存）与 OpenAI/Codex（`1.0x` 写缓存、`0.10x–0.25x` 读缓存）。
-- 定位最早改动块索引 `first_mutated_block_index`，计算：
-  - `preserved_prefix_tokens` 与 `busted_prefix_tokens`
-  - 单次重建罚金：$\text{penalty} = \text{busted\_tokens} \times h \times (r_{\text{write}} - r_{\text{read}}) / 10^6$
-  - 缓存口径每轮净省：$\text{save}_{\text{turn}} = \Delta\text{tokens} \times (h \cdot r_{\text{read}} + (1 - h) \cdot r_{\text{input}}) / 10^6$
-  - 回本轮数：$\text{break\_even} = \lceil \text{penalty} / \text{save}_{\text{turn}} \rceil$
-- 输出五档明确裁决：`NO_OP` / `CACHE_SAFE_IMMEDIATE` / `NET_WIN_FAST` / `AMORTIZES_IN_HORIZON` / `CACHE_TRAP`，并自动生成可直接套用的 Anthropic `context_management.edits` 原生配置。
+### 2. KV Prompt Cache 经济学与三协议安全手术（`cache_economics.py`、`analyzer.py`、`surgeon.py`）
+- 维护 4 档定价（`input`、`cache_read`、`cache_write`、`output`），定位最早改动块索引 `first_mutated_block_index`，计算前缀保活率、重建罚金、缓存口径每轮净省与回本轮数，输出 `NO_OP` / `CACHE_SAFE_IMMEDIATE` / `NET_WIN_FAST` / `AMORTIZES_IN_HORIZON` / `CACHE_TRAP` 五档裁决。
+- **`--cache-safe` 模式**：锁定 `blocks[0]` 系统前缀不改写，约束锚点仅以协议安全的尾部近因槽追加（100% 前缀保活、0 回本轮数）。
+- **三协议严格导出**：OpenAI Chat（双向 ID 闭合）、Anthropic Messages（顶层 `system` + `cache_control: ephemeral`、保证 `messages[0].role == "user"` 与严格交替）、OpenAI Responses API（`instructions` + `input[]`）。
 
-### 3. 长度校准位置风险模型与多协议安全手术（`analyzer.py` & `surgeon.py`）
-- **长度校准启发式**：引入 `context_length_risk_factor`（< 2,000 tokens 极低衰减，>= 16,000 tokens 达到完整 U 型谷底），明确标注为 *Positional Risk Heuristic*。
-- **`--cache-safe` 模式**：禁改 `blocks[0]` 系统前缀，约束锚点仅以协议安全的尾部近因槽追加，保证 **100% 前缀保活、0 回本轮数**。
-- **三协议严格导出**：
-  - `openai`：自动闭合悬挂 `tool_call`，保证双向 ID 100% 匹配。
-  - `anthropic`：系统块全部置顶至顶层 `system` 并附带 `cache_control: {"type": "ephemeral"}`，`messages[]` 中零 `role="system"`、严格 `user/assistant` 交替合并。
-  - `responses`：输出 `instructions` + `input[]`（`function_call` / `function_call_output`）。
+### 3. CI 回归对比与 SARIF 2.1.0 标准导出（`diff.py` & `sarif.py`）
+- **`diff.py`**：支持轨迹对轨迹（`diff_traces`）与 MCP 单服/舰队对舰队（`diff_mcp_audits`），检测健康分滑坡、Token 税蠕增、新增高危病理、新增跨服碰撞与新增无上限列表工具；回归时返回 `verdict="REGRESSION"` 与 `exit_code=2`，并生成 GitHub PR Markdown 摘要。
+- **`sarif.py`**：输出符合 `sarif-2.1.0.json` 规范的静态分析报告，覆盖 `CTX001`–`CTX008`（轨迹病理）与 `MCP001`–`MCP005`（MCP Schema 膨胀/无上限列表/深嵌套/语义碰撞/高 Eager 税），自动归一化相对 POSIX 路径以适配 GitHub Code Scanning。
 
-### 4. MCP Fleet 体检、HTML 报告与 CI 门禁（`mcp_auditor.py` & `mcp_reporter.py`）
-- 支持 `--discover`（安全只读静态缓存 Schema + 配置盘点，绝不读取/打印密钥与环境变量）、实时 `stdio` 与 Streamable HTTP/SSE 探测。
-- 采用 **名称 Jaccard (0.35) + 描述 TF-IDF 余弦/Jaccard (0.50) + 参数名 Jaccard (0.15)** 混合碰撞引擎，支持单服与跨服碰撞检测。
-- 输出 `MCPDeferredPlan`、`deferred_manifest.json`、单文件交互式 HTML 体检台（支持开关单个 MCP、切换模型计价、模拟 Deferred Tool Search）以及 `exit_code=2` CI 门禁与 `action.yml`。
+### 4. 生产级同步/异步/LangGraph 运行时护盾与高可靠 MCP 代理（`guard.py`、`mcp_proxy.py`、`watcher.py`）
+- **`ContextGuard` (`guard.py`)**：提供同步包装器（`wrap_openai_client` / `wrap_anthropic_client`）、非阻塞异步包装器（`wrap_async_openai_client` / `wrap_async_anthropic_client`，经 `asyncio.to_thread` 避免阻塞事件循环）与 `make_langgraph_context_guard_node()`（同时兼容字典消息与 LangChain 消息对象）。
+- **`DeferredMCPProxy` (`mcp_proxy.py`)**：零依赖 `stdio` JSON-RPC 2.0 代理网关，将 1..N 个下游 MCP 压缩为 2 个元工具（~237 tok/turn）。具备线程安全 `_write_lock`、后台 `stderr` 环形排空防管道死锁、每请求独立 `queue.Queue` + RPC 超时、多服同名防歧义校验、下游进程崩溃合并自重启（`auto_restart`）与线程安全运行统计（`runtime_stats()`）。
+- **`watcher.py`**：基于 `(mtime_ns, size)` 轮询的零代理实时监听面板。
 
-### 5. 非循环验证与瘦身交互 HTML（`replay.py` & `reporter.py`）
-- `replay.py` 同时校验 OpenAI / Anthropic / Responses 三协议硬不变量，并为在线模型重放提供结构化正负断言（`must_include_all` / `must_include_any` / `must_not_include`），杜绝关键词命中式假阳性。
-- `reporter.py` 复用不变块缓存 Token、对超 35k 大轨迹启用轻量化客户端重建导出，将 156k 真实 Codex 会话的单文件 HTML 体积压缩超过 50%。
-
-### 6. v2.5 运行时扩展层（`mcp_proxy.py`、`guard.py`、`watcher.py`）
-- **`DeferredMCPProxy`（`mcp_proxy.py`）**：零依赖 `stdio` JSON-RPC 2.0 代理网关，启动时索引 1..N 个下游 MCP 的全量 Schema，对外仅暴露 `mcp_search_tools`（BM25/TF-IDF + 前缀加权）与 `mcp_call_tool`（透明转发 + `trim_verbose_text` 超大回执限流护盾），将 35–70 工具的 Schema 税压缩 92%–99%。
-- **`ContextGuard`（`guard.py`）**：生产级嵌入式 Python 中间件（`wrap_openai_client` / `wrap_anthropic_client`），发请求前毫秒级执行诊断与 KV 缓存回本裁决，高缓存命中下自动避开 `CACHE_TRAP` 降级为 `CACHE_SAFE_ANCHOR`，并始终闭合悬挂 `tool_call`。
-- **`watcher.py`（`context-mri watch`）**：基于 `(mtime_ns, size)` 轻量轮询的零代理实时监听面板，支持 `--latest` 自动跟随活跃 Codex/Claude 会话与 `--json` 流式输出。
+### 5. 本地零依赖交互驾驶舱（`server.py` -> `context-mri serve`）
+- 纯标准库 `ThreadingHTTPServer`，默认严格绑定 `127.0.0.1`，附加 `X-Content-Type-Options: nosniff`、`Referrer-Policy: no-referrer`、`X-Frame-Options: SAMEORIGIN`。
+- 会话路由使用不透明 ID 白名单（`demo` / `s_<sha1_10>`），杜绝任意路径穿越；上传体检接口强制 20 MB 体积上限。

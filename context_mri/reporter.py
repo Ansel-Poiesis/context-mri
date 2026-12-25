@@ -40,7 +40,7 @@ def render_terminal_report(
     *,
     console: Optional[Console] = None,
 ) -> None:
-    """Render a crisp, high-SNR ContextMRI v2.0 diagnostic report to the terminal via Rich."""
+    """Render a crisp, high-SNR ContextMRI v3.0 diagnostic report to the terminal via Rich."""
     con = console or Console()
 
     header = Text()
@@ -452,7 +452,7 @@ def render_html_report(
         default_cache_mode=default_cache_mode,
     )
     json_blob = json.dumps(payload, ensure_ascii=False).replace("</", "<\\/")
-    safe_title = html.escape(f"ContextMRI v2.0 | {report.session_id}")
+    safe_title = html.escape(f"ContextMRI v3.0 | {report.session_id}")
 
     return f"""<!DOCTYPE html>
 <html lang="zh-CN">
@@ -839,7 +839,7 @@ def render_html_report(
 <div class="shell">
   <header class="topbar">
     <div class="brand">
-      <h1>ContextMRI v2.0</h1>
+      <h1>ContextMRI v3.0</h1>
       <div class="meta-strip" id="metaStrip"></div>
     </div>
     <div class="controls-right">

@@ -1,4 +1,12 @@
-"""Unified trace loader with automatic multi-format sniffing."""
+"""Unified trace loader with automatic 5-ecosystem format sniffing.
+
+Supports:
+- OpenAI Chat Completions / Responses API / Codex CLI (`openai_trace`)
+- Anthropic Messages API / Claude Code JSONL (`anthropic_jsonl`)
+- Google Gemini API / Vertex AI / Gemini CLI (`gemini_trace`)
+- LangGraph Checkpoints & LangChain Events (`langgraph_trace`)
+- OpenTelemetry GenAI (`gen_ai.*`) / Langfuse / Phoenix Spans (`otel_genai`)
+"""
 
 from __future__ import annotations
 
@@ -8,13 +16,17 @@ from typing import Any, Optional, Union
 
 from .anthropic_jsonl import AnthropicJsonlAdapter
 from .base import ParsedTrace, TraceAdapter
+from .gemini_trace import GeminiTraceAdapter
 from .langgraph_trace import LangGraphTraceAdapter
 from .openai_trace import OpenAITraceAdapter
+from .otel_genai import OTelGenAIAdapter
 
 ADAPTERS: dict[str, TraceAdapter] = {
     "anthropic_jsonl": AnthropicJsonlAdapter(),
     "openai_trace": OpenAITraceAdapter(),
+    "gemini_trace": GeminiTraceAdapter(),
     "langgraph_trace": LangGraphTraceAdapter(),
+    "otel_genai": OTelGenAIAdapter(),
 }
 
 FORMAT_ALIASES: dict[str, str] = {
@@ -27,9 +39,17 @@ FORMAT_ALIASES: dict[str, str] = {
     "codex": "openai_trace",
     "responses": "openai_trace",
     "openai_trace": "openai_trace",
+    "gemini": "gemini_trace",
+    "vertex": "gemini_trace",
+    "gemini_trace": "gemini_trace",
     "langgraph": "langgraph_trace",
     "langchain": "langgraph_trace",
     "langgraph_trace": "langgraph_trace",
+    "otel": "otel_genai",
+    "opentelemetry": "otel_genai",
+    "langfuse": "otel_genai",
+    "phoenix": "otel_genai",
+    "otel_genai": "otel_genai",
 }
 
 
@@ -39,7 +59,6 @@ def _decode_raw_text(raw_text: str) -> tuple[Any, list[dict[str, Any]]]:
     if not stripped:
         return None, []
 
-    # Try full JSON document first
     try:
         parsed = json.loads(stripped)
         if isinstance(parsed, dict):
@@ -50,7 +69,6 @@ def _decode_raw_text(raw_text: str) -> tuple[Any, list[dict[str, Any]]]:
     except json.JSONDecodeError:
         pass
 
-    # Fall back to JSONL line-by-line decoding (tolerant of trailing partial/blank lines)
     lines: list[dict[str, Any]] = []
     for raw_line in stripped.splitlines():
         line = raw_line.strip()
@@ -110,7 +128,9 @@ def load_trace(
 __all__ = [
     "ADAPTERS",
     "AnthropicJsonlAdapter",
+    "GeminiTraceAdapter",
     "LangGraphTraceAdapter",
+    "OTelGenAIAdapter",
     "OpenAITraceAdapter",
     "ParsedTrace",
     "TraceAdapter",

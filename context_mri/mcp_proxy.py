@@ -26,7 +26,7 @@ from .surgeon import trim_verbose_text
 from .tokenizer import estimate_tokens
 
 PROXY_SERVER_NAME = "context-mri-proxy"
-PROXY_SERVER_VERSION = "2.5.0"
+PROXY_SERVER_VERSION = "3.0.0"
 PROTOCOL_VERSION = "2024-11-05"
 
 _TERM_RE = re.compile(r"[a-zA-Z0-9_]{2,}|[\u4e00-\u9fff]{1,2}")
@@ -92,12 +92,23 @@ class IndexedTool:
 class DownstreamStdioClient:
     """Deadlock-free, timeout-guarded JSON-RPC 2.0 stdio client for a downstream MCP server."""
 
-    def __init__(self, spec: DownstreamServerSpec, *, rpc_timeout: float = 30.0) -> None:
+    def __init__(
+        self,
+        spec: DownstreamServerSpec,
+        *,
+        rpc_timeout: float = 30.0,
+        auto_restart: bool = True,
+    ) -> None:
         self.spec = spec
         self.rpc_timeout = max(1.0, float(rpc_timeout))
+        self.auto_restart = auto_restart
         self._proc: Optional[subprocess.Popen[str]] = None
         self._next_id = 1
         self._lock = threading.Lock()
+        self._write_lock = threading.Lock()
+        self._restart_lock = threading.Lock()
+        self._gen = 0
+        self.restart_count = 0
         self._pending: dict[int, queue.Queue[dict[str, Any]]] = {}
         self._stderr_ring: deque[str] = deque(maxlen=200)
         self._notifications: deque[dict[str, Any]] = deque(maxlen=100)
@@ -187,14 +198,41 @@ class DownstreamStdioClient:
         tools = (list_res.get("result") or {}).get("tools") or []
         return [t for t in tools if isinstance(t, dict)]
 
+    def is_alive(self) -> bool:
+        return self._proc is not None and self._proc.poll() is None and not self._closed.is_set()
+
+    def ensure_restarted(self, failed_gen: int) -> list[dict[str, Any]]:
+        """Coalesced thread-safe restart when a downstream child crashes or closes stdout."""
+        with self._restart_lock:
+            if self._gen != failed_gen and self.is_alive():
+                return []
+            self.close()
+            tools = self.start()
+            self.restart_count += 1
+            self._gen += 1
+            return tools
+
     def call_tool(self, tool_name: str, arguments: dict[str, Any]) -> dict[str, Any]:
-        return self._rpc("tools/call", {"name": tool_name, "arguments": arguments})
+        gen = self._gen
+        try:
+            if not self.is_alive() and self.auto_restart:
+                self.ensure_restarted(gen)
+                gen = self._gen
+            return self._rpc("tools/call", {"name": tool_name, "arguments": arguments})
+        except (RuntimeError, BrokenPipeError, OSError):
+            if not self.auto_restart:
+                raise
+            self.ensure_restarted(gen)
+            return self._rpc("tools/call", {"name": tool_name, "arguments": arguments})
 
     def _send_raw(self, payload: dict[str, Any]) -> None:
-        if not self._proc or not self._proc.stdin:
-            raise RuntimeError(f"Downstream MCP server '{self.spec.name}' is not running.")
-        self._proc.stdin.write(json.dumps(payload, ensure_ascii=False) + "\n")
-        self._proc.stdin.flush()
+        line = json.dumps(payload, ensure_ascii=False) + "\n"
+        with self._write_lock:
+            proc = self._proc
+            if not proc or not proc.stdin:
+                raise RuntimeError(f"Downstream MCP server '{self.spec.name}' is not running.")
+            proc.stdin.write(line)
+            proc.stdin.flush()
 
     def _rpc(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
         if not self._proc or not self._proc.stdin:
@@ -261,12 +299,14 @@ class DeferredMCPProxy:
         eager_tools: Optional[Sequence[str]] = None,
         max_output_tokens: int = 2500,
         rpc_timeout: float = 30.0,
+        auto_restart: bool = True,
         model_name: str = "claude-sonnet-4-5",
     ) -> None:
         self.specs = list(downstream_specs)
         self.eager_allowlist = {t.strip() for t in (eager_tools or []) if t.strip()}
         self.max_output_tokens = max(200, int(max_output_tokens))
         self.rpc_timeout = rpc_timeout
+        self.auto_restart = auto_restart
         self.model_name = model_name
 
         self._clients: dict[str, DownstreamStdioClient] = {}
@@ -275,8 +315,14 @@ class DeferredMCPProxy:
         self._bare_collisions: dict[str, list[str]] = {}
         self._df: Counter[str] = Counter()
         self._started = False
+        self._metrics_lock = threading.Lock()
         self.downstream_total_schema_tokens = 0
         self.exposed_schema_tokens = 0
+        self._search_calls = 0
+        self._calls_proxied = 0
+        self._calls_failed = 0
+        self._output_caps_triggered = 0
+        self._output_tokens_saved_total = 0
 
     def start(self) -> None:
         if self._started:
@@ -285,7 +331,7 @@ class DeferredMCPProxy:
         raw_to_qualified: dict[str, list[str]] = {}
 
         for spec in self.specs:
-            client = DownstreamStdioClient(spec, rpc_timeout=self.rpc_timeout)
+            client = DownstreamStdioClient(spec, rpc_timeout=self.rpc_timeout, auto_restart=self.auto_restart)
             tools = client.start()
             srv_name = spec.name or str(client.server_info.get("name") or "downstream")
             self._clients[srv_name] = client
@@ -409,11 +455,45 @@ class DeferredMCPProxy:
                         )
                         new_toks = estimate_tokens(trimmed, model=self.model_name)
                     footer = f"\n[ContextMRI Proxy Output Guard: capped {toks:,} -> {new_toks:,} tokens (limit={self.max_output_tokens:,})]"
+                    saved = max(0, toks - new_toks)
+                    with self._metrics_lock:
+                        self._output_caps_triggered += 1
+                        self._output_tokens_saved_total += saved
                     new_content.append({**item, "text": trimmed + footer})
                     continue
             new_content.append(item)
 
         return {**rpc_resp, "result": {**result, "content": new_content}}
+
+    def runtime_stats(self) -> dict[str, Any]:
+        """Return live thread-safe proxy telemetry (schema savings, output caps, restarts)."""
+        with self._metrics_lock:
+            search_calls = self._search_calls
+            calls_proxied = self._calls_proxied
+            calls_failed = self._calls_failed
+            caps = self._output_caps_triggered
+            saved_out = self._output_tokens_saved_total
+        restarts = sum(c.restart_count for c in self._clients.values())
+        saved_schema = max(0, self.downstream_total_schema_tokens - self.exposed_schema_tokens)
+        pct = (
+            round((saved_schema / self.downstream_total_schema_tokens) * 100.0, 1)
+            if self.downstream_total_schema_tokens > 0
+            else 0.0
+        )
+        return {
+            "wrapped_servers": len(self._clients),
+            "wrapped_tools": len(self._index),
+            "downstream_schema_tokens": self.downstream_total_schema_tokens,
+            "exposed_schema_tokens": self.exposed_schema_tokens,
+            "schema_tokens_saved_per_turn": saved_schema,
+            "schema_reduction_pct": pct,
+            "search_calls": search_calls,
+            "calls_proxied": calls_proxied,
+            "calls_failed": calls_failed,
+            "restarts": restarts,
+            "output_caps_triggered": caps,
+            "output_tokens_saved_total": saved_out,
+        }
 
     def invoke_downstream(self, tool_name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         if tool_name in self._bare_collisions:
@@ -425,8 +505,16 @@ class DeferredMCPProxy:
                 f"Unknown downstream tool {tool_name!r}. Call `mcp_search_tools` first to discover available tool names."
             )
         client = self._clients[entry.server_name]
-        raw_resp = client.call_tool(entry.raw_name, arguments)
-        return self._cap_tool_result(raw_resp)
+        try:
+            raw_resp = client.call_tool(entry.raw_name, arguments)
+            capped = self._cap_tool_result(raw_resp)
+            with self._metrics_lock:
+                self._calls_proxied += 1
+            return capped
+        except Exception:
+            with self._metrics_lock:
+                self._calls_failed += 1
+            raise
 
     def handle_request(self, req: dict[str, Any]) -> Optional[dict[str, Any]]:
         if not self._started:
@@ -473,10 +561,13 @@ class DeferredMCPProxy:
             args = params.get("arguments") or {}
             try:
                 if name == "mcp_search_tools":
+                    with self._metrics_lock:
+                        self._search_calls += 1
                     matches = self.search_tools(str(args.get("query") or ""), top_k=int(args.get("top_k", 5)))
                     payload = {
                         "total_indexed_tools": len(self._index),
                         "returned": len(matches),
+                        "proxy_stats": self.runtime_stats(),
                         "tools": matches,
                     }
                     return {

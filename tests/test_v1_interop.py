@@ -44,7 +44,7 @@ class TestV1SuiteInterop(unittest.TestCase):
             cwd=PROJECT_ROOT,
         )
         self.assertEqual(own_audit.server_name, "context-mri")
-        self.assertEqual(own_audit.server_version, "2.0.0")
+        self.assertEqual(own_audit.server_version, "3.0.0")
         self.assertGreaterEqual(own_audit.tool_count, 4)
         self.assertLess(own_audit.total_schema_tokens, 900)
         self.assertEqual(len(own_audit.collisions), 0)

@@ -1,4 +1,4 @@
-"""Reproducible ContextMRI v2.0 Benchmark Suite.
+"""Reproducible ContextMRI v3.0 Benchmark Suite.
 
 Runs deterministic end-to-end benchmarks across bundled traces and synthetic MCP fleets:
 1. 20-turn Billing Audit (Anthropic/Claude Code JSONL)
@@ -169,7 +169,7 @@ def run_all_benchmarks(*, write_markdown: bool = True) -> dict:
 
     if write_markdown:
         md_lines = [
-            "# ContextMRI v2.5 Reproducible Benchmark Results",
+            "# ContextMRI v3.0 Reproducible Benchmark Results",
             "",
             "> Generated deterministically by `python -B -X utf8 benchmarks/run_benchmarks.py` (zero external API keys, zero synthetic live-LLM claims).",
             "",
