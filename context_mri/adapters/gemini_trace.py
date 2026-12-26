@@ -89,6 +89,7 @@ class GeminiTraceAdapter(TraceAdapter):
     ) -> int:
         raw_role = str(entry.get("role") or "user").lower()
         role = "assistant" if raw_role == "model" else ("system" if raw_role == "system" else "user")
+        start = len(blocks)
         parts = entry.get("parts")
         if not isinstance(parts, list):
             txt = flatten_content_text(entry.get("content") or entry.get("text")).strip()
@@ -97,6 +98,8 @@ class GeminiTraceAdapter(TraceAdapter):
                     turn_index += 1
                 btype = "system" if role == "system" else ("assistant" if role == "assistant" else "user")
                 blocks.append(build_block(role=role, block_type=btype, content=txt, turn_index=turn_index))
+                if role == "assistant":
+                    blocks[-1].starts_assistant_message = True
             return turn_index
 
         has_pure_fn_resp = all(isinstance(p, dict) and "functionResponse" in p for p in parts if isinstance(p, dict))
@@ -186,6 +189,8 @@ class GeminiTraceAdapter(TraceAdapter):
                     )
                 )
 
+        if role == "assistant" and len(blocks) > start:
+            blocks[start].starts_assistant_message = True
         return turn_index
 
     def parse(

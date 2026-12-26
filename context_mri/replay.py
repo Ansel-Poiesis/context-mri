@@ -84,23 +84,35 @@ class ABReplayReport(BaseModel):
     summary: str
 
 
+def _open_call(pending: set[str], call_id: Any) -> bool:
+    if not isinstance(call_id, str) or not call_id.strip() or call_id in pending:
+        return False
+    pending.add(call_id)
+    return True
+
+
+def _close_call(pending: set[str], call_id: Any) -> bool:
+    if not isinstance(call_id, str) or call_id not in pending:
+        return False
+    pending.remove(call_id)
+    return True
+
+
 def verify_tool_pairing(messages: list[dict[str, Any]]) -> bool:
-    """Verify strict OpenAI Chat tool_call <-> tool reply ordering and exact ID set equality."""
-    called_ids: set[str] = set()
-    replied_ids: set[str] = set()
+    """Require one contiguous batch of replies per Chat assistant tool-call group."""
+    pending: set[str] = set()
     for msg in messages:
         role = msg.get("role")
-        if role == "assistant":
-            for tc in msg.get("tool_calls") or []:
-                tid = tc.get("id")
-                if tid:
-                    called_ids.add(str(tid))
-        elif role == "tool":
-            tid = msg.get("tool_call_id")
-            if not tid or str(tid) not in called_ids:
+        if role == "tool":
+            if not _close_call(pending, msg.get("tool_call_id")):
                 return False
-            replied_ids.add(str(tid))
-    return called_ids == replied_ids
+            continue
+        if pending:
+            return False
+        for call in msg.get("tool_calls") or []:
+            if role != "assistant" or not isinstance(call, dict) or not _open_call(pending, call.get("id")):
+                return False
+    return not pending
 
 
 def verify_anthropic_protocol(payload: dict[str, Any]) -> bool:
@@ -114,7 +126,7 @@ def verify_anthropic_protocol(payload: dict[str, Any]) -> bool:
     if msgs and msgs[0].get("role") != "user":
         return False
     prev_role: Optional[str] = None
-    pending_tool_ids: set[str] = set()
+    pending: set[str] = set()
 
     for m in msgs:
         role = m.get("role")
@@ -125,42 +137,47 @@ def verify_anthropic_protocol(payload: dict[str, Any]) -> bool:
         content = m.get("content")
         blocks = content if isinstance(content, list) else []
 
-        if pending_tool_ids:
-            if role != "user":
+        # A user may include text after the results, never before or between them.
+        for block in blocks:
+            if not isinstance(block, dict):
                 return False
-            returned = {
-                str(b.get("tool_use_id"))
-                for b in blocks
-                if isinstance(b, dict) and b.get("type") == "tool_result" and b.get("tool_use_id")
-            }
-            if not pending_tool_ids.issubset(returned):
+            if block.get("type") == "tool_use":
+                if role != "assistant" or not _open_call(pending, block.get("id")):
+                    return False
+            elif block.get("type") == "tool_result":
+                if role != "user" or not _close_call(pending, block.get("tool_use_id")):
+                    return False
+            elif role == "user" and pending:
                 return False
-            pending_tool_ids = set()
-
-        if role == "assistant":
-            for b in blocks:
-                if isinstance(b, dict) and b.get("type") == "tool_use" and b.get("id"):
-                    pending_tool_ids.add(str(b["id"]))
+        if role == "user" and pending:
+            return False
 
         prev_role = role
 
-    return not pending_tool_ids
+    return not pending
 
 
 def verify_responses_protocol(payload: dict[str, Any]) -> bool:
-    """Verify every `function_call.call_id` has a matching `function_call_output.call_id`."""
-    called: set[str] = set()
-    replied: set[str] = set()
-    for item in payload.get("input") or []:
+    """Match Responses items by call_id, permitting non-message items such as reasoning."""
+    items = payload.get("input") or []
+    if isinstance(items, str):
+        return True  # A plain text request has no function calls.
+    pending: set[str] = set()
+    receiving_outputs = False
+    for item in items:
+        if not isinstance(item, dict):
+            return False
         itype = item.get("type")
-        if itype == "function_call" and item.get("call_id"):
-            called.add(str(item["call_id"]))
-        elif itype == "function_call_output":
-            cid = str(item.get("call_id") or "")
-            if not cid or cid not in called:
+        if itype == "function_call":
+            if receiving_outputs or not _open_call(pending, item.get("call_id")):
                 return False
-            replied.add(cid)
-    return called == replied
+        elif itype == "function_call_output":
+            if not _close_call(pending, item.get("call_id")):
+                return False
+            receiving_outputs = bool(pending)
+        elif pending and (itype == "message" or "role" in item):
+            return False
+    return not pending
 
 
 def evaluate_assertions(reply: str, assertions: Sequence[ReplayAssertion]) -> tuple[float, list[AssertionOutcome]]:
@@ -250,13 +267,16 @@ def run_ab_replay(
     chosen = list(actions) if actions is not None else list(ALL_SURGERY_ACTIONS)
     surg = surgery or apply_surgery(report, chosen, cache_mode=cache_mode)
 
-    # Raw unrepaired baseline to honestly measure before-surgery dangling call failures
+    # All three baselines must observe the same unresolved calls and original replies.
     before_msgs, _ = blocks_to_openai_messages(report.blocks, repair_dangling_calls=False)
-    after_msgs = surg.cleaned_messages
+    before_anth = blocks_to_anthropic_payload(report.blocks, model_name=report.model_name, repair_dangling_calls=False)
+    before_resp = blocks_to_responses_payload(report.blocks, model_name=report.model_name, repair_dangling_calls=False)
+    # Moving system instructions to a top-level field can hide an interrupted call.
+    # Keep the original ordering check alongside the target format's own invariants.
+    original_pairs_valid = verify_tool_pairing(before_msgs)
 
-    before_anth = blocks_to_anthropic_payload(report.blocks, model_name=report.model_name)
+    after_msgs = surg.cleaned_messages
     after_anth = blocks_to_anthropic_payload(surg.cleaned_blocks, model_name=report.model_name)
-    before_resp = blocks_to_responses_payload(report.blocks, model_name=report.model_name)
     after_resp = blocks_to_responses_payload(surg.cleaned_blocks, model_name=report.model_name)
 
     constraints = _extract_all_constraints(report)
@@ -274,9 +294,9 @@ def run_ab_replay(
         message_count=len(before_msgs),
         prompt_tokens=report.total_tokens,
         single_turn_cost_usd=estimate_cost_usd(report.total_tokens, report.model_name),
-        tool_pairing_valid=verify_tool_pairing(before_msgs),
-        anthropic_protocol_valid=verify_anthropic_protocol(before_anth),
-        responses_protocol_valid=verify_responses_protocol(before_resp),
+        tool_pairing_valid=original_pairs_valid,
+        anthropic_protocol_valid=verify_anthropic_protocol(before_anth) and original_pairs_valid,
+        responses_protocol_valid=verify_responses_protocol(before_resp) and original_pairs_valid,
         preserved_constraints=before_kept,
         total_constraints=len(constraints),
         constraint_attention_avg=report.constraint_attention_avg,

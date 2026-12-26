@@ -6,9 +6,9 @@
 
 | Workload | Format | Tokens (Before -> After) | Health | Protocol Pairing (OAI / Anth / Resp) | KV Cache Hit | Cache Verdict (Break-Even) | Latency |
 | --- | --- | --- | --- | --- | ---: | --- | ---: |
-| 20-Turn Billing Audit (Claude Code) | `anthropic_jsonl` | 10,575 -> 4,258 (-59.7%) | 40 -> 98 | True->True / True / True | 85.0% | `NET_WIN_FAST` (3t) | 16.0 ms |
-| ChaosLLM Attack Trace (OpenAI) | `openai_trace` | 3,495 -> 1,658 (-52.6%) | 46 -> 100 | True->True / True / True | 85.0% | `NET_WIN_FAST` (2t) | 6.5 ms |
-| Interrupted Codex CLI (96.5% Cache Hit) | `openai_trace` | 550 -> 262 (-52.4%) | 44 -> 99 | False->True / True / True | 96.1% | `AMORTIZES_IN_HORIZON` (5t) | 2.5 ms |
+| 20-Turn Billing Audit (Claude Code) | `anthropic_jsonl` | 10,575 -> 4,296 (-59.4%) | 40 -> 98 | True->True / True / True | 85.0% | `NET_WIN_FAST` (3t) | 19.8 ms |
+| ChaosLLM Attack Trace (OpenAI) | `openai_trace` | 3,495 -> 1,670 (-52.2%) | 47 -> 100 | True->True / True / True | 85.0% | `NET_WIN_FAST` (2t) | 7.8 ms |
+| Interrupted Codex CLI (96.5% Cache Hit) | `openai_trace` | 550 -> 240 (-56.4%) | 44 -> 99 | False->True / True / True | 96.1% | `AMORTIZES_IN_HORIZON` (4t) | 2.1 ms |
 
 ## 2. Multi-Server MCP Fleet Schema Tax, Deferred Loading & Live `mcp-proxy` Benchmark
 
@@ -25,4 +25,4 @@
 
 | Scenario | Decision | KV Prefix Preserved | Overhead |
 | --- | --- | ---: | ---: |
-| 20-turn billing trace @ 98% cache hit, 2 remaining turns | `CACHE_SAFE_ANCHOR` | 100.0% | 10.87 ms |
+| 20-turn billing trace @ 98% cache hit, 2 remaining turns | `CACHE_SAFE_ANCHOR` | 100.0% | 11.32 ms |

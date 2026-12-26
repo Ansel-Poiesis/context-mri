@@ -149,6 +149,7 @@ class LangGraphTraceAdapter(TraceAdapter):
             return turn_index
 
         if role == "assistant":
+            start = len(blocks)
             if text:
                 blocks.append(build_block(role="assistant", block_type="assistant", content=text, turn_index=turn_index, timestamp=ts, metadata=extra_meta))
             tool_calls = msg.get("tool_calls") or (msg.get("additional_kwargs") or {}).get("tool_calls") or []
@@ -177,6 +178,8 @@ class LangGraphTraceAdapter(TraceAdapter):
                             metadata={**extra_meta, "tool_input": args},
                         )
                     )
+            if len(blocks) > start:
+                blocks[start].starts_assistant_message = True
             return turn_index
 
         if text:

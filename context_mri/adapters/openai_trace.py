@@ -38,7 +38,7 @@ class OpenAITraceAdapter(TraceAdapter):
     def sniff(self, data: Any, lines: list[dict[str, Any]]) -> float:
         score = 0.0
         if isinstance(data, dict):
-            if "input" in data and isinstance(data["input"], list):
+            if isinstance(data.get("input"), (list, str)):
                 score = max(score, 0.93)
             if "messages" in data and isinstance(data["messages"], list):
                 msgs = data["messages"]
@@ -132,6 +132,7 @@ class OpenAITraceAdapter(TraceAdapter):
             return turn_index
 
         if role == "assistant":
+            start = len(blocks)
             reasoning = msg.get("reasoning_content") or msg.get("reasoning")
             if isinstance(reasoning, str) and reasoning.strip():
                 blocks.append(
@@ -179,6 +180,8 @@ class OpenAITraceAdapter(TraceAdapter):
                             metadata={"tool_input": args},
                         )
                     )
+            if len(blocks) > start:
+                blocks[start].starts_assistant_message = True
             return turn_index
 
         # user
@@ -234,6 +237,7 @@ class OpenAITraceAdapter(TraceAdapter):
                         },
                     )
                 )
+                blocks[-1].starts_assistant_message = True
             return turn_index
 
         if "role" in item:
@@ -302,6 +306,7 @@ class OpenAITraceAdapter(TraceAdapter):
             txt = str(item.get("text") or "").strip()
             if txt:
                 blocks.append(build_block(role="assistant", block_type="assistant", content=txt, turn_index=turn_index, timestamp=ts))
+                blocks[-1].starts_assistant_message = True
             return turn_index
 
         if itype == "input_text":
@@ -408,6 +413,10 @@ class OpenAITraceAdapter(TraceAdapter):
                 for m in data["messages"]:
                     if isinstance(m, dict):
                         turn_index = self._consume_chat_message(m, turn_index, blocks)
+            elif isinstance(data.get("input"), str):
+                turn_index = self._consume_chat_message(
+                    {"role": "user", "content": data["input"]}, turn_index, blocks
+                )
             elif isinstance(data.get("input"), list):
                 for item in data["input"]:
                     if isinstance(item, dict):

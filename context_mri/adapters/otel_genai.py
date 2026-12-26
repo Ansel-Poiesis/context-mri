@@ -143,6 +143,7 @@ class OTelGenAIAdapter(TraceAdapter):
             return turn_index
 
         if role == "assistant":
+            start = len(blocks)
             if text:
                 blocks.append(build_block(role="assistant", block_type="assistant", content=text, turn_index=turn_index, timestamp=ts))
             tcs = msg.get("tool_calls")
@@ -176,6 +177,8 @@ class OTelGenAIAdapter(TraceAdapter):
                             metadata={"tool_input": args},
                         )
                     )
+            if len(blocks) > start:
+                blocks[start].starts_assistant_message = True
             return turn_index
 
         if text:
@@ -200,7 +203,12 @@ class OTelGenAIAdapter(TraceAdapter):
         def _emit_unique(msg: dict[str, Any], ts: Optional[str] = None) -> None:
             nonlocal turn_index
             sig = json.dumps(
-                {"r": msg.get("role"), "c": str(msg.get("content") or "")[:300], "tc": msg.get("tool_calls"), "id": msg.get("tool_call_id")},
+                {
+                    "r": msg.get("role"),
+                    "c": msg.get("content"),
+                    "tc": msg.get("tool_calls"),
+                    "id": msg.get("tool_call_id") or msg.get("id"),
+                },
                 sort_keys=True,
                 ensure_ascii=False,
             )

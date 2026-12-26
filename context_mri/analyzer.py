@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 import re
-from collections import defaultdict
+from collections import defaultdict, deque
 from pathlib import Path
 from typing import Any, Optional, Union
 
@@ -219,81 +219,85 @@ def _compute_compounding_metrics(blocks: list[ContextBlock]) -> tuple[int, int, 
     return max_turn, compounded_total, remaining_by_idx
 
 
+def _pair_tool_results(blocks: list[ContextBlock]) -> tuple[dict[int, int], set[int]]:
+    """Return call-to-reply indices and replies that separate incomplete batches."""
+    pairs: dict[int, int] = {}
+    protected: set[int] = set()
+    i = 0
+    while i < len(blocks):
+        if blocks[i].block_type != "tool_call":
+            i += 1
+            continue
+        turn = blocks[i].turn_index
+        pending: dict[Optional[str], deque[int]] = defaultdict(deque)
+        while i < len(blocks) and blocks[i].turn_index == turn and blocks[i].block_type in {
+            "assistant", "tool_call", "thinking"
+        }:
+            if blocks[i].block_type == "tool_call":
+                pending[blocks[i].tool_call_id].append(i)
+            i += 1
+
+        start = i
+        while i < len(blocks) and blocks[i].block_type in {"tool_result", "thinking"}:
+            cid = blocks[i].tool_call_id
+            if blocks[i].block_type == "tool_result" and cid and cid in pending:
+                # Repeated IDs within one batch are ambiguous. Use declaration order.
+                pairs[pending[cid].popleft()] = i
+                if not pending[cid]:
+                    del pending[cid]
+            i += 1
+        if pending:
+            # Collapsing the last reply here could let a dangling call consume
+            # the next batch's result if both batches use the same identifier.
+            protected.update(range(start, i))
+    return pairs, protected
+
+
 def _detect_stale_tool_bloat(
     blocks: list[ContextBlock],
     remaining_by_idx: dict[int, int],
+    pairs: dict[int, int],
 ) -> list[PathologyFinding]:
-    """Detect superseded/repeated tool reads & identical idempotent queries (incl. Codex `exec`/Bash)."""
-    call_to_result: dict[str, ContextBlock] = {}
-    for b in blocks:
-        if b.block_type == "tool_result" and b.tool_call_id:
-            call_to_result[b.tool_call_id] = b
-
-    # Track indices of write/edit mutations per file target for post-edit staleness annotation
+    """Only a completed, equivalent read can replace an earlier successful snapshot."""
+    groups: dict[tuple[str, str, str], list[tuple[ContextBlock, ContextBlock]]] = defaultdict(list)
     writes_by_target: dict[str, list[int]] = defaultdict(list)
     for b in blocks:
         if b.block_type == "tool_call" and b.tool_intent == "write" and b.tool_target:
-            writes_by_target[b.tool_target.lower()].append(b.index)
-
-    groups: dict[str, list[tuple[ContextBlock, Optional[ContextBlock]]]] = defaultdict(list)
-    for b in blocks:
-        if b.block_type != "tool_call":
+            writes_by_target[b.tool_target].append(b.index)
+        if b.index not in pairs:
             continue
         tname = (b.tool_name or "").strip().lower()
-        res = call_to_result.get(b.tool_call_id or "") if b.tool_call_id else None
-        if (tname in PURE_READ_TOOLS or b.tool_intent == "read") and b.tool_target:
-            sig = f"read::{b.tool_target.lower()}"
-        elif (tname in IDEMPOTENT_QUERY_TOOLS or b.tool_intent == "query") and b.tool_args_key:
-            sig = f"query::{b.tool_args_key}"
-        elif b.tool_intent != "write" and b.tool_args_key:
-            sig = f"exact::{b.tool_args_key}"
-        else:
+        if b.tool_intent == "write" or (
+            tname not in PURE_READ_TOOLS and tname not in IDEMPOTENT_QUERY_TOOLS
+            and b.tool_intent not in {"read", "query"}
+        ):
             continue
-        groups[sig].append((b, res))
+        res = blocks[pairs[b.index]]
+        if res.is_error or not b.tool_args_key:
+            continue
+        # Shell keys can contain just a path. Include the full normalized invocation
+        # to distinguish head/tail, offsets, working directories and case-sensitive paths.
+        groups[(b.tool_args_key, b.content, res.content)].append((b, res))
 
     findings: list[PathologyFinding] = []
     fid = 1
-    for sig, occurrences in groups.items():
+    for occurrences in groups.values():
         if len(occurrences) < 2:
             continue
-        # Keep the latest non-error occurrence fresh
-        fresh_idx = len(occurrences) - 1
-        for k in range(len(occurrences) - 1, -1, -1):
-            _, res = occurrences[k]
-            if res is None or not res.is_error:
-                fresh_idx = k
-                break
+        fresh_block_idx = occurrences[-1][0].index
+        stale_indices = [b.index for pair in occurrences[:-1] for b in pair]
+        wasted = sum(blocks[i].tokens for i in stale_indices)
+        compounded = sum(blocks[i].tokens * remaining_by_idx.get(i, 1) for i in stale_indices)
+        write_positions = writes_by_target.get(occurrences[0][0].tool_target or "", [])
+        superseded_after_edit = any(occurrences[0][0].index < wp < fresh_block_idx for wp in write_positions)
 
-        stale_indices: list[int] = []
-        wasted = 0
-        compounded = 0
-        superseded_after_edit = False
-        target_lower = (occurrences[0][0].tool_target or "").lower()
-        write_positions = writes_by_target.get(target_lower, [])
-        fresh_block_idx = occurrences[fresh_idx][0].index
-
-        for k, (call_blk, res_blk) in enumerate(occurrences):
-            if k == fresh_idx:
-                continue
-            if res_blk is not None and res_blk.is_error:
-                continue
-            if any(call_blk.index < wp < fresh_block_idx for wp in write_positions):
-                superseded_after_edit = True
-            stale_indices.append(call_blk.index)
-            wasted += call_blk.tokens
-            compounded += call_blk.tokens * remaining_by_idx.get(call_blk.index, 1)
-            if res_blk is not None:
-                stale_indices.append(res_blk.index)
-                wasted += res_blk.tokens
-                compounded += res_blk.tokens * remaining_by_idx.get(res_blk.index, 1)
-
-        if not stale_indices or wasted < 40:
+        if wasted < 40:
             continue
 
         sample_call = occurrences[0][0]
-        target_label = sample_call.tool_target or sample_call.tool_name or sig
+        target_label = sample_call.tool_target or sample_call.tool_name or "tool"
         severity = "critical" if wasted >= 1200 else ("high" if wasted >= 450 else "medium")
-        edit_note = "（其间发生过文件修改，旧快照已彻底过期）" if superseded_after_edit else ""
+        edit_note = "（其间有写入调用，回执仍相同）" if superseded_after_edit else ""
         findings.append(
             PathologyFinding(
                 finding_id=f"stale_{fid:02d}",
@@ -301,7 +305,7 @@ def _detect_stale_tool_bloat(
                 severity=severity,  # type: ignore[arg-type]
                 title=f"过期重复工具回执：{sample_call.tool_name or 'tool'}({target_label[:54]})",
                 diagnosis=(
-                    f"同一目标被重复读取/查询 {len(occurrences)} 次{edit_note}，旧版本调用与回执仍在上下文中占用 "
+                    f"相同参数及回执重复出现 {len(occurrences)} 次{edit_note}，旧版本调用与回执仍在上下文中占用 "
                     f"{wasted:,} tokens 死空间（跨轮复利消耗约 {compounded:,} tokens），仅需保留最新一次结果。"
                 ),
                 block_indices=sorted(stale_indices),
@@ -323,18 +327,20 @@ def _detect_stale_tool_bloat(
     return findings
 
 
-def _detect_dangling_tool_calls(blocks: list[ContextBlock]) -> tuple[list[str], list[PathologyFinding]]:
+def _detect_dangling_tool_calls(
+    blocks: list[ContextBlock],
+    pairs: dict[int, int],
+) -> tuple[list[str], list[PathologyFinding]]:
     """Detect interrupted/crashed sessions with assistant tool_calls lacking any tool_result."""
-    replied_ids = {b.tool_call_id for b in blocks if b.block_type == "tool_result" and b.tool_call_id}
     dangling_blocks = [
         b
         for b in blocks
-        if b.block_type == "tool_call" and b.tool_call_id and b.tool_call_id not in replied_ids
+        if b.block_type == "tool_call" and b.index not in pairs
     ]
     if not dangling_blocks:
         return [], []
 
-    dangling_ids = [str(b.tool_call_id) for b in dangling_blocks]
+    dangling_ids = [b.tool_call_id or f"call_{b.index:03d}" for b in dangling_blocks]
     wasted = sum(b.tokens for b in dangling_blocks)
     finding = PathologyFinding(
         finding_id="dangling_01",
@@ -343,7 +349,7 @@ def _detect_dangling_tool_calls(blocks: list[ContextBlock]) -> tuple[list[str], 
         title=f"悬挂未配对工具调用：{len(dangling_blocks)} 个 tool_call 缺少回执（重放必报 HTTP 400）",
         diagnosis=(
             f"检测到 {len(dangling_blocks)} 个中断/未闭合的工具调用（ID: {', '.join(dangling_ids[:3])}），"
-            f"在原始轨迹中无对应 tool_result；直接重放给 OpenAI/Anthropic API 会触发严格配对校验报错，"
+            f"在当前工具调用批次中无对应 tool_result；直接重放给 OpenAI/Anthropic API 会触发严格配对校验报错，"
             f"手术导出时将自动闭合或安全修复。"
         ),
         block_indices=[b.index for b in dangling_blocks],
@@ -357,12 +363,13 @@ def _detect_dangling_tool_calls(blocks: list[ContextBlock]) -> tuple[list[str], 
 
 def _detect_retry_spirals(
     blocks: list[ContextBlock],
+    pairs: dict[int, int],
+    protected: set[int],
     remaining_by_idx: dict[int, int],
 ) -> list[PathologyFinding]:
-    """Detect consecutive error-retry spirals (2+ consecutive failed tool attempts)."""
-    call_idx_by_id = {b.tool_call_id: b.index for b in blocks if b.block_type == "tool_call" and b.tool_call_id}
-
-    error_results = [b for b in blocks if b.block_type == "tool_result" and b.is_error]
+    """Detect consecutive failed attempts, excluding concurrently issued calls."""
+    call_for = {result: call for call, result in pairs.items()}
+    error_results = [b for b in blocks if b.index in call_for and b.is_error]
     if len(error_results) < 2:
         return []
 
@@ -371,9 +378,14 @@ def _detect_retry_spirals(
 
     for prev_err, cur_err in zip(error_results, error_results[1:]):
         between = blocks[prev_err.index + 1 : cur_err.index]
-        has_user_break = any(x.role == "user" for x in between)
+        has_user_break = any(x.role in {"user", "system", "developer"} for x in between)
         has_success_tool = any(x.block_type == "tool_result" and not x.is_error for x in between)
-        if not has_user_break and not has_success_tool and (cur_err.index - prev_err.index) <= 8:
+        if (
+            call_for[cur_err.index] > prev_err.index
+            and not has_user_break
+            and not has_success_tool
+            and cur_err.index - prev_err.index <= 8
+        ):
             current_cluster.append(cur_err)
         else:
             if len(current_cluster) >= 2:
@@ -384,18 +396,15 @@ def _detect_retry_spirals(
         clusters.append(current_cluster)
 
     findings: list[PathologyFinding] = []
-    for cid, cluster in enumerate(clusters, start=1):
+    for cluster in clusters:
+        if any(err.index in protected for err in cluster):
+            continue
+        cid = len(findings) + 1
         first_err = cluster[0]
         last_err = cluster[-1]
-        start_idx = call_idx_by_id.get(first_err.tool_call_id or "", first_err.index)
+        start_idx = call_for[first_err.index]
         end_idx = last_err.index
-        spiral_indices = [
-            b.index
-            for b in blocks[start_idx : end_idx + 1]
-            if b.role != "user" and b.block_type != "system"
-        ]
-        if not spiral_indices:
-            continue
+        spiral_indices = [i for err in cluster for i in (call_for[err.index], err.index)]
 
         wasted = sum(blocks[i].tokens for i in spiral_indices)
         net_waste = max(0, wasted - 45)
@@ -423,6 +432,7 @@ def _detect_retry_spirals(
                     "attempts": len(cluster),
                     "tools": tools_involved,
                     "sample_error": sample_error,
+                    "last_error": last_err.content.splitlines()[0][:120] if last_err.content else "error",
                     "start_index": start_idx,
                     "end_index": end_idx,
                 },
@@ -519,7 +529,7 @@ def _detect_verbose_tool_outputs(
     fid = 1
 
     for blk in blocks:
-        if blk.block_type != "tool_result" or blk.is_error or blk.index in already_claimed:
+        if blk.block_type != "tool_result" or blk.is_error or blk.has_constraint or blk.index in already_claimed:
             continue
         if blk.tokens < token_threshold:
             continue
@@ -801,8 +811,8 @@ def _build_recommended_actions(findings: list[PathologyFinding]) -> list[Surgery
         (
             "collapse_retry_spirals",
             "折叠连续报错重试死循环",
-            "将多轮连续报错重试的堆栈与试错对话合并为 1 条结构化排错摘要。",
-            "完整保留首尾错因与排障结论，消除失败过程噪音。",
+            "仅将连续失败的调用和回执折叠为摘要，保留中途对话和成功调用。",
+            "保留首末两次报错的首行摘要，每行最多 120 个字符。",
         ),
         (
             "pin_constraints_to_edges",
@@ -814,7 +824,7 @@ def _build_recommended_actions(findings: list[PathologyFinding]) -> list[Surgery
             "trim_verbose_tool_outputs",
             "首尾保真裁剪冗长工具日志",
             "对超长低信噪比工具回执保留头尾行及关键表头/异常行，折叠中间刷屏噪音。",
-            "保留表头、汇总行与所有 Error/Warn 关键行，仅折叠中间重复日志。",
+            "默认保留首尾和最多 4 行中间要点，跳过含已识别约束的回执。",
         ),
     ]
 
@@ -874,9 +884,10 @@ def analyze_blocks(
     max_turn, compounded_session_tokens, remaining_by_idx = _compute_compounding_metrics(blocks)
     slots = compute_attention_slots(blocks)
 
-    stale_findings = _detect_stale_tool_bloat(blocks, remaining_by_idx)
-    dangling_ids, dangling_findings = _detect_dangling_tool_calls(blocks)
-    spiral_findings = _detect_retry_spirals(blocks, remaining_by_idx)
+    pairs, protected = _pair_tool_results(blocks)
+    stale_findings = _detect_stale_tool_bloat(blocks, remaining_by_idx, pairs)
+    dangling_ids, dangling_findings = _detect_dangling_tool_calls(blocks, pairs)
+    spiral_findings = _detect_retry_spirals(blocks, pairs, protected, remaining_by_idx)
     buried_findings = _detect_buried_constraints(blocks, slots, total_tokens)
 
     claimed_indices = {

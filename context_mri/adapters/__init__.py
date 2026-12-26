@@ -11,6 +11,7 @@ Supports:
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 from typing import Any, Optional, Union
 
@@ -20,7 +21,6 @@ from .gemini_trace import GeminiTraceAdapter
 from .langgraph_trace import LangGraphTraceAdapter
 from .openai_trace import OpenAITraceAdapter
 from .otel_genai import OTelGenAIAdapter
-from ..tokenizer import _BASE64_DATA_URI_RE
 
 ADAPTERS: dict[str, TraceAdapter] = {
     "anthropic_jsonl": AnthropicJsonlAdapter(),
@@ -54,49 +54,265 @@ FORMAT_ALIASES: dict[str, str] = {
 }
 
 
-def _sanitize_jsonl_line(line: str) -> str:
-    """Strip multi-megabyte inline base64 data URIs on huge lines before JSON decoding."""
-    if len(line) > 8192 and "data:image/" in line:
-        return _BASE64_DATA_URI_RE.sub("data:image/png;base64,<omitted>", line)
-    return line
+# Stop at the URI boundary. Finding the next JSON quote would discard inline
+# instructions and could mistake an escaped quote for the end of the string.
+_MIME_SUBTYPE_BYTES = frozenset(b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.+-")
+_MIME_SUBTYPE_CHARS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.+-")
+_B64_BYTES = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/="
+_B64_STR_DELETE_MAP = {ord(c): None for c in "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/="}
+_NON_B64_BYTES_RE = re.compile(rb"[^A-Za-z0-9+/=]")
+_NON_B64_STR_RE = re.compile(r"[^A-Za-z0-9+/=]")
+_EXACT_SCAN_THRESHOLD = 65536
+_TAIL_PROBE_INITIAL = 4096
+_TAIL_PROBE_MAX = 65536
 
 
-def _strip_b64_data_uris_bytes(raw_bytes: bytes) -> bytes:
-    """Strip multi-megabyte inline `data:image/...;base64,...` JSON string payloads at C bytes.find() speed."""
+def _strip_b64_data_uris_bytes(raw_bytes: bytes, *, _first_idx: int = -1) -> bytes:
+    """Strip inline `data:image/<subtype>;base64,<>=64 b64 bytes>` payloads without swallowing trailing text.
+
+    Uses monotonic single-byte `bytes.find` (C `memchr`) cursors for structural delimiters
+    (`"`, `\\`, `:`) so multi-image lines remain strictly O(N), exact regex scanning for
+    spans <= 64 KiB, and exponential tail rollback for immediate non-escaped trailing text
+    (e.g. Markdown `)`, CJK characters, or prose) on multi-megabyte payloads.
+    """
     marker = b"data:image/"
-    idx = raw_bytes.find(marker)
+    idx = _first_idx if _first_idx >= 0 else raw_bytes.find(marker)
     if idx < 0:
         return raw_bytes
+
+    n = len(raw_bytes)
     out = bytearray()
     pos = 0
-    n = len(raw_bytes)
+
+    # Monotonic single-byte memchr cursors: (hit, scanned_to) invariants guarantee O(N) total scan.
+    q_hit = -1
+    bs_hit = -1
+    bs_scan = 0
+    col_hit = -1
+    col_scan = 0
+
     while idx >= 0:
-        b64_pos = raw_bytes.find(b";base64,", idx, idx + 64)
-        if b64_pos < 0:
-            out.extend(raw_bytes[pos : idx + len(marker)])
-            pos = idx + len(marker)
+        subtype_start = idx + 11
+        b64_pos = raw_bytes.find(b";base64,", subtype_start, subtype_start + 128)
+        if b64_pos <= subtype_start or any(b not in _MIME_SUBTYPE_BYTES for b in raw_bytes[subtype_start:b64_pos]):
+            out.extend(raw_bytes[pos:subtype_start])
+            pos = subtype_start
             idx = raw_bytes.find(marker, pos)
             continue
-        end_quote = raw_bytes.find(b'"', b64_pos + 8)
-        if end_quote < 0:
-            end_quote = n
-        # Only strip when payload is actually large (>= 64 bytes of base64)
-        if end_quote - (b64_pos + 8) >= 64:
-            out.extend(raw_bytes[pos : b64_pos + 8])
+
+        start = b64_pos + 8
+
+        # 1. Next quote '"' (or raw newline if unquoted)
+        if q_hit < start:
+            q_hit = raw_bytes.find(b'"', start)
+            if q_hit < 0:
+                q_hit = n
+        end = q_hit
+        if end == n:
+            nl = raw_bytes.find(b"\n", start, end)
+            if nl >= 0:
+                end = nl
+
+        # 2. Next backslash '\' (stops at JSON escapes: \n, \r, \t, \", \\, \uXXXX)
+        if end - start >= 64:
+            if bs_hit >= start:
+                if bs_hit < end:
+                    end = bs_hit
+            else:
+                sf = start if start > bs_scan else bs_scan
+                if sf < end:
+                    found = raw_bytes.find(b"\\", sf, end)
+                    if found >= 0:
+                        bs_hit = found
+                        bs_scan = found + 1
+                        end = found
+                    else:
+                        bs_hit = -1
+                        bs_scan = end
+
+        # 3. Next colon ':' (stops before any subsequent data:image/ or URI/JSON key)
+        if end - start >= 64:
+            if col_hit >= start:
+                if col_hit < end:
+                    end = col_hit
+            else:
+                sf = start if start > col_scan else col_scan
+                if sf < end:
+                    found = raw_bytes.find(b":", sf, end)
+                    if found >= 0:
+                        col_hit = found
+                        col_scan = found + 1
+                        end = found
+                    else:
+                        col_hit = -1
+                        col_scan = end
+
+        span = end - start
+        if span >= 64:
+            if span <= _EXACT_SCAN_THRESHOLD:
+                m = _NON_B64_BYTES_RE.search(raw_bytes, start, end)
+                if m is not None:
+                    end = m.start()
+            else:
+                # Exact tail verification + exponential rollback for non-escaped trailing text
+                win = _TAIL_PROBE_INITIAL
+                probe_end = end
+                bad_start = -1
+                while probe_end > start:
+                    probe_start = max(start, probe_end - win)
+                    if raw_bytes[probe_start:probe_end].translate(None, _B64_BYTES):
+                        bad_start = probe_start
+                        probe_end = probe_start
+                        win = min(win * 2, _TAIL_PROBE_MAX)
+                    else:
+                        break
+                if bad_start >= 0:
+                    m = _NON_B64_BYTES_RE.search(raw_bytes, bad_start, end)
+                    if m is not None:
+                        end = m.start()
+
+        if end - start >= 64:
+            out.extend(raw_bytes[pos:start])
             out.extend(b"<omitted>")
-            pos = end_quote
+            pos = end
         else:
-            out.extend(raw_bytes[pos:end_quote])
-            pos = end_quote
+            out.extend(raw_bytes[pos:start])
+            pos = start
         idx = raw_bytes.find(marker, pos)
+
     out.extend(raw_bytes[pos:])
     return bytes(out)
 
 
+def _strip_b64_data_uris_str(text: str, *, _first_idx: int = -1) -> str:
+    """Zero-encode string counterpart of `_strip_b64_data_uris_bytes` for in-memory traces."""
+    marker = "data:image/"
+    idx = _first_idx if _first_idx >= 0 else text.find(marker)
+    if idx < 0:
+        return text
+
+    n = len(text)
+    out: list[str] = []
+    pos = 0
+
+    q_hit = -1
+    bs_hit = -1
+    bs_scan = 0
+    col_hit = -1
+    col_scan = 0
+
+    while idx >= 0:
+        subtype_start = idx + 11
+        b64_pos = text.find(";base64,", subtype_start, subtype_start + 128)
+        if b64_pos <= subtype_start or any(c not in _MIME_SUBTYPE_CHARS for c in text[subtype_start:b64_pos]):
+            out.append(text[pos:subtype_start])
+            pos = subtype_start
+            idx = text.find(marker, pos)
+            continue
+
+        start = b64_pos + 8
+
+        if q_hit < start:
+            q_hit = text.find('"', start)
+            if q_hit < 0:
+                q_hit = n
+        end = q_hit
+        if end == n:
+            nl = text.find("\n", start, end)
+            if nl >= 0:
+                end = nl
+
+        if end - start >= 64:
+            if bs_hit >= start:
+                if bs_hit < end:
+                    end = bs_hit
+            else:
+                sf = start if start > bs_scan else bs_scan
+                if sf < end:
+                    found = text.find("\\", sf, end)
+                    if found >= 0:
+                        bs_hit = found
+                        bs_scan = found + 1
+                        end = found
+                    else:
+                        bs_hit = -1
+                        bs_scan = end
+
+        if end - start >= 64:
+            if col_hit >= start:
+                if col_hit < end:
+                    end = col_hit
+            else:
+                sf = start if start > col_scan else col_scan
+                if sf < end:
+                    found = text.find(":", sf, end)
+                    if found >= 0:
+                        col_hit = found
+                        col_scan = found + 1
+                        end = found
+                    else:
+                        col_hit = -1
+                        col_scan = end
+
+        span = end - start
+        if span >= 64:
+            if span <= _EXACT_SCAN_THRESHOLD:
+                m = _NON_B64_STR_RE.search(text, start, end)
+                if m is not None:
+                    end = m.start()
+            else:
+                win = _TAIL_PROBE_INITIAL
+                probe_end = end
+                bad_start = -1
+                while probe_end > start:
+                    probe_start = max(start, probe_end - win)
+                    if text[probe_start:probe_end].translate(_B64_STR_DELETE_MAP):
+                        bad_start = probe_start
+                        probe_end = probe_start
+                        win = min(win * 2, _TAIL_PROBE_MAX)
+                    else:
+                        break
+                if bad_start >= 0:
+                    m = _NON_B64_STR_RE.search(text, bad_start, end)
+                    if m is not None:
+                        end = m.start()
+
+        if end - start >= 64:
+            out.append(text[pos:start])
+            out.append("<omitted>")
+            pos = end
+        else:
+            out.append(text[pos:start])
+            pos = start
+        idx = text.find(marker, pos)
+
+    out.append(text[pos:])
+    return "".join(out)
+
+
+def _sanitize_jsonl_line(line: str) -> str:
+    if len(line) > 8192:
+        idx = line.find("data:image/")
+        if idx >= 0:
+            return _strip_b64_data_uris_str(line, _first_idx=idx)
+    return line
+
+
+def _trim_jsonl_bytes(raw_line: bytes) -> bytes:
+    """Avoid copying multi-megabyte JSONL lines just to strip trailing whitespace."""
+    if not raw_line:
+        return b""
+    if len(raw_line) > 8192 and raw_line[0] in (123, 91):  # '{' or '['
+        return raw_line
+    return raw_line.strip()
+
+
 def _decode_json_bytes_line(raw_bytes: bytes) -> Any:
     """Decode one JSONL line from raw UTF-8 bytes in C, stripping giant inline base64 data URIs when present."""
-    if len(raw_bytes) > 8192 and b"data:image/" in raw_bytes:
-        raw_bytes = _strip_b64_data_uris_bytes(raw_bytes)
+    if len(raw_bytes) > 8192:
+        idx = raw_bytes.find(b"data:image/")
+        if idx >= 0:
+            raw_bytes = _strip_b64_data_uris_bytes(raw_bytes, _first_idx=idx)
     try:
         return json.loads(raw_bytes)
     except UnicodeDecodeError:
@@ -108,7 +324,7 @@ def _decode_file_streaming(path: Path) -> tuple[Any, list[dict[str, Any]]]:
     with path.open("rb") as fh:
         first_line = b""
         for raw_line in fh:
-            stripped = raw_line.strip()
+            stripped = _trim_jsonl_bytes(raw_line)
             if stripped:
                 if stripped.startswith(b"\xef\xbb\xbf"):
                     stripped = stripped[3:].lstrip()
@@ -129,7 +345,7 @@ def _decode_file_streaming(path: Path) -> tuple[Any, list[dict[str, Any]]]:
         if first_parsed:
             next_line = b""
             for raw_line in fh:
-                stripped = raw_line.strip()
+                stripped = _trim_jsonl_bytes(raw_line)
                 if stripped:
                     next_line = stripped
                     break
@@ -150,7 +366,7 @@ def _decode_file_streaming(path: Path) -> tuple[Any, list[dict[str, Any]]]:
             except json.JSONDecodeError:
                 pass
             for raw_line in fh:
-                stripped = raw_line.strip()
+                stripped = _trim_jsonl_bytes(raw_line)
                 if not stripped:
                     continue
                 try:
@@ -168,7 +384,61 @@ def _decode_file_streaming(path: Path) -> tuple[Any, list[dict[str, Any]]]:
 
 def _decode_raw_text(raw_text: str) -> tuple[Any, list[dict[str, Any]]]:
     """Decode either a single JSON document or newline-delimited JSONL records."""
-    stripped = raw_text.strip()
+    if not raw_text:
+        return None, []
+    if raw_text.startswith("\ufeff"):
+        raw_text = raw_text[1:]
+
+    # Fast line-first path mirrors `_decode_file_streaming` so multi-line JSONL traces
+    # with giant inline images are never sanitized or copied twice, while single-line
+    # inputs with a trailing newline avoid copying the entire buffer via `splitlines()`.
+    nl_pos = raw_text.find("\n")
+    if (nl_pos >= 0 and nl_pos < len(raw_text) - 1) or (nl_pos < 0 and "\r" in raw_text):
+        raw_lines = raw_text.splitlines()
+        first_idx = -1
+        first_line = ""
+        for i, candidate in enumerate(raw_lines):
+            if candidate and not candidate.isspace():
+                first_idx = i
+                first_line = candidate if (len(candidate) > 8192 and candidate[0] in "{[") else candidate.strip()
+                break
+        if first_idx < 0:
+            return None, []
+
+        first_obj: Any = None
+        first_parsed = False
+        try:
+            first_obj = json.loads(_sanitize_jsonl_line(first_line))
+            first_parsed = True
+        except json.JSONDecodeError:
+            first_parsed = False
+
+        if first_parsed:
+            rest = [
+                ln if (len(ln) > 8192 and ln[0] in "{[") else ln.strip()
+                for ln in raw_lines[first_idx + 1 :]
+                if ln and not ln.isspace()
+            ]
+            if not rest:
+                if isinstance(first_obj, dict):
+                    return first_obj, []
+                if isinstance(first_obj, list):
+                    return first_obj, [item for item in first_obj if isinstance(item, dict)]
+                return first_obj, []
+
+            lines: list[dict[str, Any]] = []
+            if isinstance(first_obj, dict):
+                lines.append(first_obj)
+            for line in rest:
+                try:
+                    obj = json.loads(_sanitize_jsonl_line(line))
+                    if isinstance(obj, dict):
+                        lines.append(obj)
+                except json.JSONDecodeError:
+                    continue
+            return None, lines
+
+    stripped = raw_text if (len(raw_text) > 8192 and raw_text[0] in "{[") else raw_text.strip()
     if not stripped:
         return None, []
 
@@ -182,7 +452,7 @@ def _decode_raw_text(raw_text: str) -> tuple[Any, list[dict[str, Any]]]:
     except json.JSONDecodeError:
         pass
 
-    lines: list[dict[str, Any]] = []
+    lines = []
     for raw_line in stripped.splitlines():
         line = raw_line.strip()
         if not line:
@@ -228,6 +498,11 @@ def load_trace(
 
     if data is None and not lines:
         raise ValueError(f"Unable to parse any valid JSON/JSONL records from {source_path}")
+
+    # A lone chat message or JSONL envelope is valid JSON too. Route it through
+    # the same sniffing and parsing path as a multi-record transcript.
+    if isinstance(data, dict) and ("role" in data or ("type" in data and ("message" in data or "payload" in data))):
+        data, lines = None, [data]
 
     canonical_fmt = FORMAT_ALIASES.get(format_hint.strip().lower())
     if canonical_fmt is None:

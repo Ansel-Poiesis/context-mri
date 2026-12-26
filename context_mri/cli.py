@@ -70,6 +70,7 @@ def cmd_scan(
     trace_path: Path = typer.Argument(..., exists=True, readable=True, help="Path to agent JSON/JSONL trace file."),
     fmt: str = typer.Option("auto", "--format", "-f", help="Trace format: auto|openai|anthropic|claude|codex|gemini|langgraph|otel|langfuse."),
     model: Optional[str] = typer.Option(None, "--model", "-m", help="Override pricing/context-limit model name."),
+    projected_turns: Optional[int] = typer.Option(None, "--turns", min=0, help="Future turns for projected session cost savings in HTML report."),
     redact: bool = typer.Option(False, "--redact", help="Scrub API keys, emails, phones, and local user paths before export."),
     fail_below: Optional[int] = typer.Option(None, "--fail-below", help="CI gate: exit with code 2 if health_score < threshold."),
     html_out: Optional[Path] = typer.Option(None, "--html", help="Write interactive single-file HTML MRI simulator."),
@@ -85,7 +86,7 @@ def cmd_scan(
     render_terminal_report(report, console=console)
 
     if html_out is not None:
-        written = write_html_report(report, html_out)
+        written = write_html_report(report, html_out, projected_turns=projected_turns)
         console.print(f"[cyan]Interactive HTML MRI written:[/] {written}")
     if json_out is not None:
         written = export_report_json(report, json_out)
@@ -110,7 +111,7 @@ def cmd_surgery(
     ),
     fmt: str = typer.Option("auto", "--format", "-f", help="Trace format hint."),
     model: Optional[str] = typer.Option(None, "--model", "-m", help="Override pricing model name."),
-    projected_turns: Optional[int] = typer.Option(None, "--turns", help="Future turns for projected session cost savings."),
+    projected_turns: Optional[int] = typer.Option(None, "--turns", min=0, help="Future turns for projected session cost savings."),
     cache_safe: bool = typer.Option(False, "--cache-safe", help="Preserve block #0 static prefix (recency-only constraint anchor, zero prefix bust)."),
     export_format: str = typer.Option("openai", "--export-format", help="Export protocol: openai | anthropic | responses."),
     redact: bool = typer.Option(False, "--redact", help="Scrub secrets and PII before exporting reports/messages."),
@@ -138,7 +139,7 @@ def cmd_surgery(
         written = export_messages_json(result, messages_out, export_format=exp_fmt)  # type: ignore[arg-type]
         console.print(f"[green]Sanitized {exp_fmt} payload written:[/] {written}")
     if html_out is not None:
-        written = write_html_report(report, html_out, default_actions=selected, default_cache_mode=cmode)  # type: ignore[arg-type]
+        written = write_html_report(report, html_out, default_actions=selected, default_cache_mode=cmode, projected_turns=projected_turns)  # type: ignore[arg-type]
         console.print(f"[cyan]Interactive HTML simulator written:[/] {written}")
     if json_out is not None:
         written = export_report_json(report, json_out, surgery=result)

@@ -2,6 +2,24 @@
 
 All notable changes to **ContextMRI** are documented in this file.
 
+## [Unreleased]
+
+### Added & Improved
+- **Budget-first interactive HTML workbench (`context_mri/report_ui/`)**: redesigned top decision card ("Should I prune now?") with live remaining-turns slider/presets, cache hit-rate override, model pricing selector, break-even curve with keyboard navigation, marginal per-toggle token deltas, paginated findings/blocks, side-by-side raw vs. trimmed previews, and `--turns` pass-through on both `surgery` and `scan`.
+- **Lossless mega-trace exports**: deduplicated `message_pool` in HTML reports ensures complete, repaired exports for all 16 surgery combinations even on large traces while keeping browser previews clipped and `<` safely escaped inside `<script>`.
+- **Exact KV cache economics (`Decimal`)**: prefix preservation and rebuild penalties now compare actual post-repair prompt blocks at exact decimal precision (handling 0 turns, tail appends/deletions, cold cache, 100% hit rate, and sub-microdollar payback cleanly) with zero drift between Python and browser JS.
+- **Unified structural tool-pairing repair (`repair_tool_blocks`)**: unclosed calls, colliding IDs, and late/orphan results are repaired once on the block stream before token counting, KV cache economics, `ContextGuard`, and multi-protocol export—eliminating `NO_OP` / `100% prefix` contradictions when repairs insert stubs or rewrite orphan results.
+- **Strict per-batch tool pairing & message boundaries**: scoped tool call/result pairing per batch across `analyzer`, `surgeon`, `replay`, and `ContextGuard`; added private `starts_assistant_message` boundary tracking across all 5 adapters (OpenAI/Codex, Anthropic/Claude, Gemini, OTel/Langfuse, LangGraph).
+- **Local Cockpit theme alignment**: harmonized `context-mri serve` light/dark palette and icon with the updated deep-teal report design system.
+- Expanded unit & integration test suite to **117 tests**.
+
+### Fixed
+- Prevented inline `data:image/...;base64,...` stripping from swallowing subsequent user instructions or breaking on escaped quotes.
+- Prevented OTel deduplication from dropping distinct long messages sharing the first 300 characters, and added support for Responses string `input` and single-record JSON traces.
+- Hardened stale-tool deduplication, retry-spiral collapse, and verbose output trimming so distinct snapshots, parallel successes, rule files, and late receipts are never silently lost.
+- Fixed `ContextGuard.optimize_anthropic` to enforce `redact_pii=True` on both `messages` and `system`, and prevented duplicate/orphan tool results from bypassing guard validation.
+- Fixed HTML report pagination going blank when switching surgery presets shrank filtered results past the active page, restored monospace + bounded scrollable previews for `.block-detail`, and clipped gain/loss chart fills cleanly at `$0`.
+
 ## [3.1.0] - 2026-12-25
 
 ### Performance & Payload Size

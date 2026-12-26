@@ -108,6 +108,7 @@ class ContextBlock(BaseModel):
     block_id: str
     index: int
     turn_index: int = 0
+    starts_assistant_message: bool = Field(default=False, exclude=True, repr=False)
     role: RoleLiteral
     block_type: BlockTypeLiteral
     content: str

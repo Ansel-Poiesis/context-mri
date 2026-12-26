@@ -17,7 +17,8 @@ from pydantic import BaseModel, Field
 
 from .adapters import load_trace
 from .analyzer import analyze_blocks
-from .redactor import redact_messages
+from .redactor import redact_messages, redact_value
+from .replay import verify_anthropic_protocol, verify_tool_pairing
 from .surgeon import (
     ALL_SURGERY_ACTIONS,
     apply_surgery,
@@ -97,16 +98,22 @@ class ContextGuard:
             raw_telemetry=parsed.telemetry,
         )
 
-        has_dangling = len(report.dangling_tool_call_ids) > 0
         is_emergency = report.utilization_pct >= self.emergency_utilization_pct
         needs_intervention = is_emergency or report.health_score < self.min_health_trigger
 
-        if self.policy == "repair_only" or (not needs_intervention and not has_dangling):
-            if not has_dangling:
+        if self.policy == "repair_only" or not needs_intervention:
+            # A duplicate or orphan reply can leave zero dangling calls. Validate
+            # the original message boundaries before returning an unchanged request.
+            protocol_valid = (
+                verify_anthropic_protocol(raw_payload)
+                if format_hint == "anthropic"
+                else verify_tool_pairing(raw_payload["messages"])
+            )
+            if protocol_valid:
                 dt = round((time.perf_counter() - t0) * 1000.0, 2)
                 dec = GuardDecision(
                     decision="PASS_THROUGH",
-                    reason="Context healthy and protocol-valid; zero mutation to keep 100% KV cache warm.",
+                    reason="Protocol checks passed. No context surgery requested.",
                     model=active_model,
                     tokens_before=report.total_tokens,
                     tokens_after=report.total_tokens,
@@ -121,25 +128,34 @@ class ContextGuard:
                 self.history.append(dec)
                 return None, dec
 
-            repaired_msgs, rep_cnt = blocks_to_openai_messages(report.blocks, repair_dangling_calls=True)
+            repair_res = apply_surgery(
+                report,
+                [],
+                projected_turns=self.projected_turns,
+                cache_mode="standard",
+                assumed_cache_hit_rate=self.assumed_cache_hit_rate,
+            )
+            rce = repair_res.cache_economics
+            rep_cnt = repair_res.dangling_calls_repaired
             dt = round((time.perf_counter() - t0) * 1000.0, 2)
             dec = GuardDecision(
                 decision="DANGLING_REPAIR_ONLY",
-                reason=f"Repaired {rep_cnt} dangling tool_call(s) to prevent HTTP 400 without altering history.",
+                reason=f"Repaired message ordering and tool pairing without pruning. Added {rep_cnt} missing replies.",
                 model=active_model,
-                tokens_before=report.total_tokens,
-                tokens_after=report.total_tokens,
-                tokens_saved=0,
-                health_before=report.health_score,
-                health_after=report.health_score,
+                tokens_before=repair_res.original_tokens,
+                tokens_after=repair_res.cleaned_tokens,
+                tokens_saved=repair_res.tokens_saved,
+                health_before=repair_res.health_score_before,
+                health_after=repair_res.health_score_after,
                 dangling_calls_repaired=rep_cnt,
-                cache_verdict="CACHE_SAFE_IMMEDIATE",
-                prefix_preserved_pct=100.0,
-                break_even_turns=0,
+                cache_verdict=rce.verdict if rce else "CACHE_SAFE_IMMEDIATE",
+                prefix_preserved_pct=rce.prefix_preserved_pct if rce else 100.0,
+                break_even_turns=rce.break_even_turns if rce else 0,
+                projected_net_cached_savings_usd=rce.projected_net_cached_savings_usd if rce else 0.0,
                 latency_ms=dt,
             )
             self.history.append(dec)
-            return ("repaired_only", report.blocks, repaired_msgs), dec
+            return ("repaired_only", repair_res.cleaned_blocks, repair_res.cleaned_messages), dec
 
         # Evaluate full surgery candidate
         full_res = apply_surgery(
@@ -253,10 +269,15 @@ class ContextGuard:
             out: dict[str, Any] = {"messages": list(messages)}
             if system is not None:
                 out["system"] = system
-            return out, decision
-        cleaned_blocks = outcome[1]
-        anth = blocks_to_anthropic_payload(cleaned_blocks, model_name=active_model)
-        return {"system": anth["system"], "messages": anth["messages"]}, decision
+        else:
+            cleaned_blocks = outcome[1]
+            anth = blocks_to_anthropic_payload(cleaned_blocks, model_name=active_model)
+            out = {"system": anth["system"], "messages": anth["messages"]}
+        if self.redact_pii:
+            out["messages"], _ = redact_messages(out["messages"])
+            if "system" in out and out["system"] is not None:
+                out["system"], _ = redact_value(out["system"])
+        return out, decision
 
     async def optimize_openai_async(
         self,

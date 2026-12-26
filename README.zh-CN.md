@@ -43,6 +43,20 @@
 
 ---
 
+## 先判断剩余轮数，再看裁剪内容
+
+在当前工作树中生成一份可离线打开的报告。
+
+```powershell
+python -m context_mri surgery examples/bloated_agent_session.jsonl --turns 1 --html session.html
+```
+
+打开报告，先切换 1 轮和 20 轮。在同一段会话上改变缓存命中率或参考模型，观察每轮节省能否抵消第一次改写前缀的费用。零轮不计重建费。图中虚线对应净节省为零，点击曲线或用方向键可以选择轮数。模型切换仅更新内置参考单价，Token 仍取自原始分析。费用、健康分和位置风险均为估算。
+
+用「只看改动」展开精简过的回执，复核需要保留的证据。四个开关显示在其他开关保持当前状态时，各操作对 Token 的影响。仅将约束放到末尾有助于保留前缀，若同时启用其他裁剪，前缀仍可能被改写。关闭裁剪后，导出仍会处理未闭合的调用。跨过用户消息才到达的回执会保留在原位置，并注明未配对。
+
+**报告包含完整消息。** 为保证长会话导出完整，预览和导出使用不同的内容引用。分享前请先用 `--redact` 生成副本，再人工检查原文和工具参数。旧 HTML 需从原始轨迹重新生成。内置价格、离线格式校验和消息保留测试无法证明供应商实际结算、线上请求成功率或回答质量。
+
 ## 实机界面预览（纯离线、零 CDN、自动适配浅/暗模式）
 
 <picture>
@@ -78,7 +92,7 @@
 
 | 指标（198.60 MB 真机轨迹，1,259 块 / 307k tokens） | v3.0.0 | v3.1.0 | 提升 |
 | --- | ---: | ---: | --- |
-| `load_trace`（二进制流式 + C 级 `bytes.find` 剥离巨型 base64） | 2,450.5 ms | **794.3 ms** | **3.1× 提速** |
+| `load_trace`（二进制流式 + 边界安全 base64 剥离） | 2,450.5 ms | **794.3 ms** | **3.1× 提速** |
 | `render_html`（共享裁剪缓存 + 未改动块复用 + 掩码别名） | 3,571.8 ms | **443.2 ms** | **8.1× 提速** |
 | 端到端总耗时（读取 + 诊断 + 手术 + 生成交互 HTML） | 6,204.8 ms | **1,331.8 ms** | **4.7× 提速**（驾驶舱二次切回 `< 5 ms`） |
 | 单文件 HTML 体积（浏览器原生 `DecompressionStream("gzip")`） | 4,767.4 KB | **1,099.8 KB** | **-76.9%** |
@@ -126,7 +140,7 @@ context-mri scan examples/bloated_agent_session.jsonl --redact --sarif .runtime/
 # 对比前后轨迹或 MCP 工具清单，捕获 Token 膨胀与工具碰撞回归（退出码 2）
 context-mri diff baseline_mcp.json candidate_mcp.json --mcp --fail-on-regression --markdown .runtime/diff.md
 
-# 运行全量 59 项自动化单测（零告警）与可复现基准
+# 运行全量 117 项自动化单测（零告警）与可复现基准
 python -B -X utf8 -W error::ResourceWarning -m unittest discover -s tests -v
 python -B -X utf8 benchmarks/run_benchmarks.py
 ```

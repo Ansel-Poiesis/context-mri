@@ -427,19 +427,19 @@ def render_cockpit_shell_html() -> str:
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%232563eb'/%3E%3Cpath d='M9 16h14M16 9v14' stroke='%23fff' stroke-width='3' stroke-linecap='round'/%3E%3C/svg%3E" />
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 40 40'%3E%3Crect width='40' height='40' rx='11' fill='%23163c57'/%3E%3Cpath d='M6 20H13L17 9L23 31L27 20H34' fill='none' stroke='%2372efd1' stroke-width='3' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E" />
 <title>ContextMRI {safe_ver} Local Cockpit</title>
 <style>
   :root {{
     color-scheme: light dark;
-    --bg: oklch(0.985 0.004 240);
+    --bg: #f2f5f6;
     --surface: oklch(1 0 0);
     --surface-muted: oklch(0.962 0.006 240);
-    --border: oklch(0.89 0.01 240);
-    --ink: oklch(0.20 0.016 240);
-    --ink-muted: oklch(0.46 0.015 240);
-    --accent: oklch(0.50 0.16 250);
-    --accent-soft: oklch(0.94 0.03 250);
+    --border: #d7e2e4;
+    --ink: #142f43;
+    --ink-muted: #4b6574;
+    --accent: #00685f;
+    --accent-soft: #e8f6f2;
     --ok: oklch(0.50 0.14 155);
     --ok-soft: oklch(0.94 0.035 155);
     --danger: oklch(0.54 0.19 25);
@@ -450,14 +450,14 @@ def render_cockpit_shell_html() -> str:
   }}
   @media (prefers-color-scheme: dark) {{
     :root {{
-      --bg: oklch(0.16 0.014 245);
-      --surface: oklch(0.205 0.015 245);
-      --surface-muted: oklch(0.24 0.015 245);
-      --border: oklch(0.32 0.014 245);
-      --ink: oklch(0.93 0.008 240);
-      --ink-muted: oklch(0.70 0.012 240);
-      --accent: oklch(0.72 0.15 250);
-      --accent-soft: oklch(0.27 0.06 250);
+      --bg: #0e1923;
+      --surface: #152632;
+      --surface-muted: #1b2f3d;
+      --border: #324753;
+      --ink: #e9f2fa;
+      --ink-muted: #b1c5d1;
+      --accent: #76e1c9;
+      --accent-soft: #143d3c;
       --ok: oklch(0.72 0.14 155);
       --ok-soft: oklch(0.27 0.05 155);
       --danger: oklch(0.72 0.18 25);

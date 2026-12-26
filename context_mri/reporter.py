@@ -16,8 +16,8 @@ from rich.text import Text
 
 from .io_utils import atomic_write_text
 from .models import CacheModeLiteral, MRIScanReport, SurgeryResult
-from .surgeon import ALL_SURGERY_ACTIONS, apply_surgery, build_surgery_matrix
-from .tokenizer import MODEL_SPECS
+from .surgeon import ALL_SURGERY_ACTIONS, apply_surgery, blocks_to_openai_messages, build_surgery_matrix
+from .tokenizer import MODEL_SPECS, get_model_spec
 
 
 def _grade_style(grade: str) -> str:
@@ -210,8 +210,7 @@ def export_report_json(
 def _serialize_matrix_entry(
     res: SurgeryResult,
     *,
-    include_msg_refs: bool,
-    intern_fn: Any,
+    msg_refs: list[int],
 ) -> dict[str, Any]:
     post_slot_by_idx = {s.block_index: s for s in res.cleaned_attention_slots}
     cleaned_band = []
@@ -236,20 +235,6 @@ def _serialize_matrix_entry(
                     "label": (cb.constraint_snippets[0][:42] if cb.constraint_snippets else cb.block_id),
                 }
             )
-
-    msg_refs = None
-    if include_msg_refs:
-        compact: list[dict[str, Any]] = []
-        for m in res.cleaned_messages:
-            entry: dict[str, Any] = {"role": m["role"], "c": intern_fn(m.get("content"))}
-            if "tool_calls" in m:
-                entry["tool_calls"] = m["tool_calls"]
-            if "tool_call_id" in m:
-                entry["tool_call_id"] = m["tool_call_id"]
-            if "name" in m:
-                entry["name"] = m["name"]
-            compact.append(entry)
-        msg_refs = compact
 
     ce = res.cache_economics
     return {
@@ -317,16 +302,13 @@ def _build_html_payload(
         for idx in f.block_indices:
             finding_by_block.setdefault(idx, []).append(f.pathology_type)
 
-    # Collect trimmed preview text per block from mask 0001
-    trim_only = std_matrix["0001"]
-    trimmed_text_by_orig: dict[int, str] = {}
-    if trim_only.cleaned_blocks:
-        trimmed_indices = [idx for idx, disp in trim_only.block_dispositions.items() if disp == "trimmed"]
-        for orig_idx in trimmed_indices:
-            if 0 <= orig_idx < len(trim_only.cleaned_blocks):
-                trimmed_text_by_orig[orig_idx] = trim_only.cleaned_blocks[orig_idx].content
+    # Collect trimmed preview text keyed by original block index from shared trim_cache
+    trimmed_text_by_orig: dict[int, str] = {
+        orig_idx: trimmed_text
+        for orig_idx, (trimmed_text, saved_tok) in trim_cache.items()
+        if saved_tok > 0
+    }
 
-    is_mega_trace = report.total_tokens > 35_000 or len(report.blocks) > 160
     preview_cap = 1200 if is_mega_trace else 3000
 
     text_pool: list[str] = []
@@ -347,10 +329,10 @@ def _build_html_payload(
     for b in report.blocks:
         slot = slot_by_idx.get(b.index)
         preview = b.content[:220].replace("\n", " ")
-        clipped = b.content[:preview_cap] + ("\n... [truncated in UI preview]" if len(b.content) > preview_cap else "")
+        clipped = b.content[:preview_cap] + ("\n... [界面仅显示部分原文]" if len(b.content) > preview_cap else "")
         t_raw = trimmed_text_by_orig.get(b.index)
         t_clip = (
-            t_raw[:preview_cap] + ("\n... [truncated in UI preview]" if len(t_raw) > preview_cap else "")
+            t_raw[:preview_cap] + ("\n... [界面仅显示部分原文]" if len(t_raw) > preview_cap else "")
             if t_raw is not None
             else None
         )
@@ -386,17 +368,40 @@ def _build_html_payload(
     init_set = set(default_actions) if default_actions is not None else set(ALL_SURGERY_ACTIONS)
     default_bits = "".join("1" if a in init_set else "0" for a in ALL_SURGERY_ACTIONS)
 
-    # For mega traces (>35k tok), skip embedding 32 copies of full msg_refs to keep HTML < 1MB
-    embed_all_refs = not is_mega_trace
+    # Browser previews are deliberately clipped. Exports always use complete, repaired
+    # messages. Share identical envelopes across all masks, including large sessions.
+    message_pool: list[dict[str, Any]] = []
+    message_ids: dict[str, int] = {}
+    sequences: dict[int, list[int]] = {}
+
+    def serialize(res: SurgeryResult) -> dict[str, Any]:
+        key = id(res.cleaned_blocks)  # aliased masks share the same immutable result
+        if key not in sequences:
+            messages = (
+                blocks_to_openai_messages(res.cleaned_blocks, repair_dangling_calls=True)[0]
+                if is_mega_trace else res.cleaned_messages
+            )
+            refs = []
+            for msg in messages:
+                entry = {k: v for k, v in msg.items() if k != "content"}
+                entry["c"] = _intern(msg.get("content"))
+                sig = json.dumps(entry, ensure_ascii=False, separators=(",", ":"))
+                if sig not in message_ids:
+                    message_ids[sig] = len(message_pool)
+                    message_pool.append(entry)
+                refs.append(message_ids[sig])
+            sequences[key] = refs
+        return _serialize_matrix_entry(res, msg_refs=sequences[key])
+
     std_compact: dict[str, Any] = {}
     safe_compact: dict[str, Any] = {}
     for bits, res in std_matrix.items():
-        std_compact[bits] = _serialize_matrix_entry(res, include_msg_refs=embed_all_refs, intern_fn=_intern)
+        std_compact[bits] = serialize(res)
     for bits, res in safe_matrix.items():
         if bits[2] == "0":
             safe_compact[bits] = std_compact[bits]
         else:
-            safe_compact[bits] = _serialize_matrix_entry(res, include_msg_refs=embed_all_refs, intern_fn=_intern)
+            safe_compact[bits] = serialize(res)
 
     models_pricing = {
         name: {
@@ -406,7 +411,7 @@ def _build_html_payload(
             "output_per_m": spec.output_per_m,
             "context_limit": spec.context_limit,
         }
-        for name, spec in MODEL_SPECS.items()
+        for name, spec in {**MODEL_SPECS, report.model_name: get_model_spec(report.model_name)}.items()
     }
 
     return {
@@ -440,6 +445,7 @@ def _build_html_payload(
         "findings": [f.model_dump(mode="json") for f in report.findings],
         "blocks": blocks_data,
         "text_pool": text_pool,
+        "message_pool": message_pool,
         "matrix": std_compact,
         "matrix_cache_safe": safe_compact,
         "models": models_pricing,
@@ -452,18 +458,22 @@ def render_html_report(
     default_actions: Optional[list[str]] = None,
     default_cache_mode: CacheModeLiteral = "standard",
     embed: bool = False,
+    projected_turns: Optional[int] = None,
 ) -> str:
     """Render a self-contained, zero-CDN interactive HTML MRI heatmap, KV cache analyzer, and surgery simulator.
 
-    Large payloads (>120 KB) are automatically gzip-compressed and hydrated in-browser via native
-    `DecompressionStream('gzip')`, shrinking multi-megabyte trace reports by ~85%.
+    Large payloads are gzip-compressed and hydrated locally with DecompressionStream.
     """
     payload = _build_html_payload(
         report,
         default_actions=default_actions,
         default_cache_mode=default_cache_mode,
     )
-    json_blob = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).replace("</", "<\\/")
+    if projected_turns is not None:
+        if projected_turns < 0:
+            raise ValueError("projected_turns must be non-negative")
+        payload["meta"]["projected_turns"] = projected_turns
+    json_blob = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).replace("<", "\\u003c")
     use_gzip = bool(payload["meta"]["is_mega_trace"]) or len(json_blob) > 450_000
     if use_gzip:
         gz_b64 = base64.b64encode(gzip.compress(json_blob.encode("utf-8"), compresslevel=6)).decode("ascii")
@@ -471,6 +481,9 @@ def render_html_report(
     else:
         data_bootstrap = f"const MRI_DATA = {json_blob};\nconst __MRI_GZIP_B64 = null;"
 
+    ui = Path(__file__).with_name("report_ui")
+    budget_js = (ui / "budget.js").read_text(encoding="utf-8")
+    budget_css = (ui / "budget.css").read_text(encoding="utf-8")
     safe_title = html.escape(f"ContextMRI v3.1 | {report.session_id}")
     body_cls = ' class="embed-mode"' if embed else ""
 
@@ -659,30 +672,6 @@ def render_html_report(
   .delta-bad {{ color: var(--critical); font-weight: 600; }}
 
   /* KV Prompt Cache Economics Strip */
-  .cache-bar {{
-    margin-top: 14px;
-    background: var(--surface);
-    border: 1px solid var(--border);
-    border-radius: var(--radius);
-    padding: 13px 18px;
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    justify-content: space-between;
-    gap: 12px;
-  }}
-  .cache-bar.trap {{ background: var(--warn-bg); border-color: var(--warn); }}
-  .cache-bar.safe {{ background: var(--healthy-bg); border-color: var(--healthy); }}
-  .cache-metrics {{
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 16px;
-    font-family: var(--mono);
-    font-size: 12.5px;
-    font-variant-numeric: tabular-nums;
-  }}
-  .cache-explain {{ font-size: 13px; color: var(--ink); }}
 
   .section {{
     margin-top: 18px;
@@ -723,10 +712,10 @@ def render_html_report(
 
   .slice {{
     height: 100%;
-    border-right: 1px solid oklch(1 0 0 / 0.55);
+    box-shadow: inset -0.5px 0 0 #ffffff70;
     cursor: pointer;
     position: relative;
-    min-width: 2px;
+    min-width: 0;
   }}
   .slice:last-child {{ border-right: none; }}
   .slice:hover {{ filter: brightness(0.92); }}
@@ -804,6 +793,18 @@ def render_html_report(
     overflow: hidden;
   }}
 
+  .pager:not([hidden]) {{
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    align-items: center;
+    justify-content: space-between;
+    border-bottom: 1px solid var(--border);
+    background: var(--surface-subtle);
+    padding: 10px 14px;
+    font-variant-numeric: tabular-nums;
+  }}
+  .pager button:disabled {{ opacity: .5; cursor: default; }}
   .panel-header {{
     padding: 14px 18px;
     border-bottom: 1px solid var(--border);
@@ -891,43 +892,114 @@ def render_html_report(
 
   @media (max-width: 1024px) {{
     .kpi-grid {{ grid-template-columns: repeat(2, minmax(0, 1fr)); }}
+    .kpi {{ border-bottom: 1px solid var(--border); }}
+    .kpi:nth-child(2n) {{ border-right: none; }}
+    .kpi:last-child {{ grid-column: 1 / -1; border-bottom: 0; }}
     .surgery-grid {{ grid-template-columns: repeat(2, minmax(0, 1fr)); }}
     .split-grid {{ grid-template-columns: 1fr; }}
   }}
   @media (max-width: 640px) {{
     .shell {{ padding: 16px; }}
-    .kpi-grid, .surgery-grid {{ grid-template-columns: 1fr; }}
-    .kpi {{ border-right: none; border-bottom: 1px solid var(--border); }}
+    .surgery-grid {{ grid-template-columns: 1fr; }}
+    .controls-right, .model-select {{ max-width: 100%; }}
+    .kpi {{ padding: 12px; }}
+    .kpi-value {{ font-size: 20px; }}
+    .meta-strip, .kpi, .row-head {{ overflow-wrap: anywhere; }}
+    .panel-header, .row-head, .row-head > div {{ flex-wrap: wrap; }}
+    .row-head {{ gap: 5px; }}
+    .btn, .filter-btn {{ min-height: 36px; }}
+    .split-grid {{ grid-template-columns: minmax(0, 1fr); }}
   }}
+{budget_css}
 </style>
 </head>
 <body{body_cls}>
 <div class="shell">
   <header class="topbar">
     <div class="brand">
-      <h1>ContextMRI v3.1</h1>
+      <h1><svg aria-hidden="true" viewBox="0 0 40 40" width="36" height="36"><rect width="40" height="40" rx="11" fill="#163c57"/><path d="M6 20H13L17 9L23 31L27 20H34" fill="none" stroke="#72efd1" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/></svg>ContextMRI</h1>
       <div class="meta-strip" id="metaStrip"></div>
     </div>
     <div class="controls-right">
-      <select id="modelSelect" class="model-select" aria-label="选择计价模型"></select>
-      <button type="button" class="btn" id="cacheSafeBtn">Cache-Safe 零前缀击穿</button>
+      <span class="disclosure">报告含完整会话，分享前请脱敏</span>
       <select id="exportFmt" class="model-select" aria-label="导出协议格式">
         <option value="openai">OpenAI Chat</option>
         <option value="anthropic">Anthropic Messages</option>
         <option value="responses">OpenAI Responses</option>
       </select>
-      <button type="button" class="btn btn-primary" id="exportBtn">导出净化 JSON</button>
+      <button type="button" class="btn btn-primary" id="exportBtn">导出 JSON</button>
     </div>
   </header>
 
+  <section class="budget" aria-labelledby="budgetTitle">
+    <div class="assumptions">
+      <h2 id="budgetTitle">现在裁剪，划算吗？</h2>
+      <div class="field"><label for="futureTurns">还要用几轮</label>
+        <div class="adjust">
+          <input id="futureTurns" type="number" required min="0" step="1" max="9007199254740991" />
+          <button type="button" class="btn" data-turns="1">1 轮</button>
+          <button type="button" class="btn" data-turns="5">5 轮</button>
+          <button type="button" class="btn" data-turns="20">20 轮</button>
+        </div>
+      </div>
+      <div class="field"><label for="hitRate">缓存命中率</label>
+        <div class="adjust">
+          <input id="hitRate" type="number" required min="0" max="100" step="any" />
+          <span>%</span>
+          <button type="button" class="btn" id="autoRate">默认估算</button>
+        </div>
+      </div>
+      <div class="field"><label for="modelSelect">计价模型</label>
+        <select id="modelSelect" class="model-select"></select>
+      </div>
+      <div id="prices"></div>
+    </div>
+    <div class="projection">
+      <div class="reading" aria-live="polite" aria-atomic="true">
+        <div><div id="costLabel"></div><strong id="netCost"></strong></div>
+        <span id="payback"></span>
+      </div>
+      <div class="plot">
+        <svg id="costChart" role="slider" tabindex="0" aria-valuemin="0"></svg>
+        <span id="pointInfo" hidden></span>
+      </div>
+      <div id="forecastReason"></div>
+      <div class="drivers">
+        <span>缓存重建费 <b id="rewrite"></b></span>
+        <span>每轮节省 <b id="unitDelta"></b></span>
+        <span>保留前缀 <b id="prefix"></b></span>
+      </div>
+    </div>
+  </section>
+
+  <section class="section plans" aria-label="裁剪方案">
+    <div class="plan-head">
+      <h2 class="section-title">裁剪方案</h2>
+      <button type="button" class="btn" id="cacheSafeBtn">约束放在首尾</button>
+    </div>
+    <div class="surgery-grid" id="surgeryGrid"></div>
+
+    <div class="preset-row">
+      <div class="preset-group">
+        <button type="button" class="btn" id="presetAll">全部启用</button>
+        <button type="button" class="btn" id="presetCacheSafe">仅在末尾提醒</button>
+        <button type="button" class="btn" id="presetSafe">去重并提醒</button>
+        <button type="button" class="btn" id="presetReset">关闭裁剪</button>
+        <button type="button" class="btn" id="undoBtn" disabled title="快捷键 Ctrl+Z">撤销</button>
+        <button type="button" class="btn" id="redoBtn" disabled title="快捷键 Ctrl+Y">重做</button>
+      </div>
+      <div class="meta-strip" id="surgeryNote"></div>
+    </div>
+  </section>
+
   <section class="kpi-grid" aria-label="核心诊断与手术指标">
     <div class="kpi">
-      <div class="kpi-label">窗口上下文 Token</div>
+      <div class="kpi-label">裁剪后 Token</div>
       <div class="kpi-value" id="kpiTokens">-</div>
       <div class="kpi-delta" id="kpiTokensDelta">-</div>
     </div>
     <div class="kpi">
-      <div class="kpi-label">KV 缓存口径净节省</div>
+      <div class="kpi-label">预计净节省</div>
       <div class="kpi-value" id="kpiCost">-</div>
       <div class="kpi-delta" id="kpiCostDelta">-</div>
     </div>
@@ -937,31 +1009,27 @@ def render_html_report(
       <div class="kpi-delta" id="kpiDensityDelta">-</div>
     </div>
     <div class="kpi">
-      <div class="kpi-label">核心禁令位置留存</div>
+      <div class="kpi-label">约束位置评分</div>
       <div class="kpi-value" id="kpiAttention">-</div>
       <div class="kpi-delta" id="kpiAttentionDelta">-</div>
     </div>
     <div class="kpi">
-      <div class="kpi-label">上下文健康分</div>
+      <div class="kpi-label">健康分（规则估算）</div>
       <div class="kpi-value" id="kpiHealth">-</div>
       <div class="kpi-delta" id="kpiHealthDelta">-</div>
     </div>
   </section>
 
-  <section class="cache-bar" id="cacheBar" aria-label="KV Prompt Cache 经济学诊断">
-    <div class="cache-metrics" id="cacheMetrics"></div>
-    <div class="cache-explain" id="cacheExplain"></div>
-  </section>
 
   <section class="section">
     <div class="section-head">
-      <h2 class="section-title">Lost-in-the-Middle 位置注意力风险曲线与上下文切片热力带</h2>
+      <h2 class="section-title"><span title="Lost-in-the-Middle">位置风险估算与消息分布</span></h2>
       <div class="legend">
         <span class="legend-item"><span class="swatch" style="background:oklch(0.54 0.13 168)"></span>系统 / 用户 / 有效信号</span>
         <span class="legend-item"><span class="swatch" style="background:oklch(0.62 0.15 72)"></span>冗长工具回执</span>
-        <span class="legend-item"><span class="swatch" style="background:oklch(0.55 0.19 25)"></span>报错死循环 / 低谷禁令</span>
-        <span class="legend-item"><span class="swatch" style="background:oklch(0.49 0.14 255)"></span>锚定规则</span>
-        <span class="legend-item"><span class="swatch" style="background:oklch(0.76 0.01 240)"></span>已切除死空间</span>
+        <span class="legend-item"><span class="swatch" style="background:oklch(0.55 0.19 25)"></span>重复失败 / 中段约束</span>
+        <span class="legend-item"><span class="swatch" style="background:oklch(0.49 0.14 255)"></span>约束提醒</span>
+        <span class="legend-item"><span class="swatch" style="background:oklch(0.76 0.01 240)"></span>已移除</span>
       </div>
     </div>
 
@@ -970,7 +1038,7 @@ def render_html_report(
 
       <div class="band-row">
         <div class="band-meta">
-          <span>手术前切片分布（按 Token 占比等宽）</span>
+          <span>原始会话</span>
           <span class="num" id="beforeBandStat">-</span>
         </div>
         <div class="band-track" id="beforeBand"></div>
@@ -978,7 +1046,7 @@ def render_html_report(
 
       <div class="band-row">
         <div class="band-meta">
-          <span>手术后净化分布（与原窗口等比缩放）</span>
+          <span>裁剪结果</span>
           <span class="num" id="afterBandStat">-</span>
         </div>
         <div style="width:100%;background:var(--surface-subtle);border-radius:5px;padding:0;border:1px solid var(--border);overflow:hidden;">
@@ -989,39 +1057,30 @@ def render_html_report(
       <div class="anatomy-strip" id="anatomyStrip"></div>
     </div>
 
-    <div class="surgery-grid" id="surgeryGrid"></div>
-
-    <div class="preset-row">
-      <div class="preset-group">
-        <button type="button" class="btn" id="presetAll">全部启用</button>
-        <button type="button" class="btn" id="presetCacheSafe">Cache-Safe 仅锚定禁令</button>
-        <button type="button" class="btn" id="presetSafe">清理死空间与锚定</button>
-        <button type="button" class="btn" id="presetReset">重置原始态</button>
-        <button type="button" class="btn" id="undoBtn" disabled title="快捷键 Ctrl+Z">撤销</button>
-      </div>
-      <div class="meta-strip" id="surgeryNote"></div>
-    </div>
   </section>
 
   <section class="split-grid">
     <div class="panel-flat">
       <div class="panel-header">
-        <h2 class="section-title" id="findingsHeading">病理病灶清单</h2>
+        <h2 class="section-title" id="findingsHeading">诊断结果</h2>
         <span class="num" style="font-size:13px;color:var(--ink-muted);" id="wasteSummary"></span>
       </div>
+      <nav id="findingsPager" aria-label="病灶翻页" class="pager" hidden></nav>
       <div id="findingsList"></div>
     </div>
 
     <div class="panel-flat">
       <div class="panel-header">
-        <h2 class="section-title">上下文切片检视</h2>
+        <h2 class="section-title">消息明细</h2>
         <div class="filter-bar" id="filterBar">
           <button type="button" class="filter-btn active" data-filter="all">全部</button>
-          <button type="button" class="filter-btn" data-filter="pathology">仅病灶块</button>
-          <button type="button" class="filter-btn" data-filter="constraint">含禁令</button>
-          <button type="button" class="filter-btn" data-filter="tool">仅工具</button>
+          <button type="button" class="filter-btn" data-filter="changed">只看改动</button>
+          <button type="button" class="filter-btn" data-filter="pathology">有风险</button>
+          <button type="button" class="filter-btn" data-filter="constraint">含约束</button>
+          <button type="button" class="filter-btn" data-filter="tool">工具</button>
         </div>
       </div>
+      <nav id="blocksPager" aria-label="切片翻页" class="pager" hidden></nav>
       <div id="blocksList"></div>
     </div>
   </section>
@@ -1034,18 +1093,23 @@ if (new URLSearchParams(window.location.search).get("embed") === "1") {{
   document.body.classList.add("embed-mode");
 }}
 
+const PAGE_SIZE = 20;
 const state = {{
   bits: ["1", "1", "1", "1"],
   cacheMode: "standard",
   model: "claude-sonnet-4-5",
   selectedBlock: null,
+  turns: 0,
+  hit: null,
   blockFilter: "all",
+  blockPage: 0,
+  findingPage: 0,
   undoStack: [],
   redoStack: [],
 }};
 
 function snapshotControls() {{
-  return {{ bits: [...state.bits], cacheMode: state.cacheMode, model: state.model }};
+  return {{ bits: [...state.bits], cacheMode: state.cacheMode, model: state.model, turns: state.turns, hit: state.hit }};
 }}
 
 function pushUndo() {{
@@ -1066,12 +1130,14 @@ function restoreSnapshot(snap) {{
   state.bits = [...snap.bits];
   state.cacheMode = snap.cacheMode;
   state.model = snap.model;
+  state.turns = snap.turns;
+  state.hit = snap.hit;
   const sel = document.getElementById("modelSelect");
   if (sel) sel.value = state.model;
   const csBtn = document.getElementById("cacheSafeBtn");
   if (csBtn) {{
     csBtn.classList.toggle("btn-active", state.cacheMode === "cache_safe");
-    csBtn.textContent = state.cacheMode === "cache_safe" ? "Cache-Safe 已开启" : "Cache-Safe 零前缀击穿";
+    csBtn.textContent = state.cacheMode === "cache_safe" ? "约束只加在末尾" : "约束放在首尾";
   }}
   syncCheckboxes();
   updateUndoButton();
@@ -1109,45 +1175,7 @@ function modelSpec(model) {{
   return MRI_DATA.models[model] || {{ input_per_m: 3.0, cache_read_per_m: 0.30, cache_write_per_m: 3.75, context_limit: 200000 }};
 }}
 
-function computeDynamicCacheEcon(sim, model) {{
-  const spec = modelSpec(model);
-  const c = sim.cache || {{}};
-  const hit = c.hit_rate ?? MRI_DATA.meta.cache_hit_rate ?? 0.85;
-  const busted = c.busted_prefix_tokens || 0;
-  const writeDelta = Math.max(0, spec.cache_write_per_m - spec.cache_read_per_m);
-  const penalty = (busted * hit * writeDelta) / 1e6;
-  const blended = hit * spec.cache_read_per_m + (1 - hit) * spec.input_per_m;
-  const perTurnCached = (sim.tokens_saved * blended) / 1e6;
-  const perTurnUncached = (sim.tokens_saved * spec.input_per_m) / 1e6;
-  const netCached = perTurnCached * sim.projected_turns - penalty;
-  const uncachedTotal = perTurnUncached * sim.projected_turns;
-  let breakEven = 0;
-  let verdict = "NO_OP";
-  if (sim.applied_actions.length === 0) {{
-    verdict = "NO_OP";
-    breakEven = 0;
-  }} else if (busted === 0) {{
-    verdict = "CACHE_SAFE_IMMEDIATE";
-    breakEven = 0;
-  }} else if (perTurnCached <= 0) {{
-    verdict = "CACHE_TRAP";
-    breakEven = null;
-  }} else {{
-    breakEven = Math.max(1, Math.ceil(penalty / perTurnCached));
-    if (breakEven <= 3) verdict = "NET_WIN_FAST";
-    else if (breakEven <= sim.projected_turns) verdict = "AMORTIZES_IN_HORIZON";
-    else verdict = "CACHE_TRAP";
-  }}
-  return {{ hit, busted, penalty, netCached, uncachedTotal, breakEven, verdict, prefixPct: c.prefix_preserved_pct ?? 100, firstMut: c.first_mutated }};
-}}
-
-function fmtUsd(usd, signed = false) {{
-  const abs = Math.abs(usd);
-  const str = abs >= 0.1 ? abs.toFixed(3) : abs.toFixed(4);
-  if (!signed) return (usd < 0 ? "-$" : "$") + str;
-  return (usd >= 0 ? "+$" : "-$") + str;
-}}
-
+{budget_js}
 function escapeHtml(str) {{
   return String(str || "")
     .replace(/&/g, "&amp;")
@@ -1171,35 +1199,10 @@ function sliceColor(blk, disp) {{
 }}
 
 function reconstructMessagesForExport(sim) {{
-  if (sim.msg_refs) {{
-    return sim.msg_refs.map(ref => {{
-      const msg = {{ role: ref.role, content: ref.c === null ? null : MRI_DATA.text_pool[ref.c] }};
-      if (ref.tool_calls) msg.tool_calls = ref.tool_calls;
-      if (ref.tool_call_id) msg.tool_call_id = ref.tool_call_id;
-      if (ref.name) msg.name = ref.name;
-      return msg;
-    }});
-  }}
-  // Mega-trace lightweight client-side reconstruction
-  const msgs = [];
-  for (const b of MRI_DATA.blocks) {{
-    const d = sim.dispositions[String(b.index)] || "keep";
-    if (d === "excised" || d === "collapsed" || b.type === "thinking") continue;
-    const text = (d === "trimmed" && b.tc_ref !== null) ? MRI_DATA.text_pool[b.tc_ref] : MRI_DATA.text_pool[b.c_ref];
-    if (b.type === "system") msgs.push({{ role: "system", content: text }});
-    else if (b.type === "user") msgs.push({{ role: "user", content: text }});
-    else if (b.type === "assistant") msgs.push({{ role: "assistant", content: text }});
-    else if (b.type === "tool_call") {{
-      msgs.push({{
-        role: "assistant",
-        content: null,
-        tool_calls: [{{ id: b.tool_call_id || `call_${{b.index}}`, type: "function", function: {{ name: b.tool_name || "tool", arguments: JSON.stringify(b.tool_input || {{}}) }} }}]
-      }});
-    }} else if (b.type === "tool_result") {{
-      msgs.push({{ role: "tool", tool_call_id: b.tool_call_id || `call_${{b.index}}`, name: b.tool_name || "tool", content: text }});
-    }}
-  }}
-  return msgs;
+  return sim.msg_refs.map(id => {{
+    const {{ c, ...message }} = MRI_DATA.message_pool[id];
+    return {{ ...message, content: c === null ? null : MRI_DATA.text_pool[c] }};
+  }});
 }}
 
 function toAnthropicExport(openaiMsgs) {{
@@ -1214,17 +1217,18 @@ function toAnthropicExport(openaiMsgs) {{
     }}
   }};
   for (const m of openaiMsgs) {{
+    const text = (m.content || "").trim();
     if (m.role === "system" || m.role === "developer") {{
-      if (m.content) system.push({{ type: "text", text: m.content }});
+      if (text) system.push({{ type: "text", text }});
     }} else if (m.role === "user") {{
-      if (m.content) pushMsg("user", [{{ type: "text", text: m.content }}]);
+      if (text) pushMsg("user", [{{ type: "text", text }}]);
     }} else if (m.role === "assistant") {{
       const blks = [];
-      if (m.content) blks.push({{ type: "text", text: m.content }});
+      if (text) blks.push({{ type: "text", text }});
       for (const tc of (m.tool_calls || [])) {{
         let parsed = {{}};
         try {{ parsed = JSON.parse(tc.function.arguments || "{{}}"); }} catch {{ parsed = {{ raw: tc.function.arguments }}; }}
-        blks.push({{ type: "tool_use", id: tc.id, name: tc.function.name, input: parsed }});
+        blks.push({{ type: "tool_use", id: tc.id, name: tc.function.name, input: parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {{ value: parsed }} }});
       }}
       pushMsg("assistant", blks);
     }} else if (m.role === "tool") {{
@@ -1242,12 +1246,13 @@ function toResponsesExport(openaiMsgs) {{
   const instructions = [];
   const input = [];
   for (const m of openaiMsgs) {{
+    const text = (m.content || "").trim();
     if (m.role === "system" || m.role === "developer") {{
-      if (m.content) instructions.push(m.content);
+      if (text) instructions.push(text);
     }} else if (m.role === "user") {{
       input.push({{ type: "message", role: "user", content: [{{ type: "input_text", text: m.content || "" }}] }});
     }} else if (m.role === "assistant") {{
-      if (m.content) input.push({{ type: "message", role: "assistant", content: [{{ type: "output_text", text: m.content }}] }});
+      if (text) input.push({{ type: "message", role: "assistant", content: [{{ type: "output_text", text }}] }});
       for (const tc of (m.tool_calls || [])) {{
         input.push({{ type: "function_call", call_id: tc.id, name: tc.function.name, arguments: tc.function.arguments || "{{}}" }});
       }}
@@ -1260,9 +1265,7 @@ function toResponsesExport(openaiMsgs) {{
 
 function initStaticControls() {{
   const meta = MRI_DATA.meta;
-  const telNote = meta.telemetry_ground_truth ? `  telemetry=${{meta.telemetry_api_calls}}calls(${{(meta.cache_hit_rate*100).toFixed(1)}}%hit)` : "";
-  document.getElementById("metaStrip").textContent =
-    `session=${{meta.session_id}}  format=${{meta.source_format}}  turns=${{meta.total_turns}}  blocks=${{meta.total_blocks}}${{telNote}}`;
+  byId("metaStrip").textContent = `${{meta.session_id}}　${{meta.total_turns}} 轮 / ${{meta.total_blocks}} 块　${{meta.tokenizer_backend === "hybrid-zero-dep" ? "本地估算" : meta.tokenizer_backend}}`;
 
   const sel = document.getElementById("modelSelect");
   const modelNames = Object.keys(MRI_DATA.models);
@@ -1270,8 +1273,7 @@ function initStaticControls() {{
   for (const m of modelNames) {{
     const opt = document.createElement("option");
     opt.value = m;
-    const sp = MRI_DATA.models[m];
-    opt.textContent = sp ? `${{m}} ($${{sp.input_per_m}}/M | cache $${{sp.cache_read_per_m}}/M)` : m;
+    opt.textContent = m;
     if (m === state.model) opt.selected = true;
     sel.appendChild(opt);
   }}
@@ -1280,7 +1282,7 @@ function initStaticControls() {{
   const csBtn = document.getElementById("cacheSafeBtn");
   const syncCacheBtn = () => {{
     csBtn.classList.toggle("btn-active", state.cacheMode === "cache_safe");
-    csBtn.textContent = state.cacheMode === "cache_safe" ? "Cache-Safe 已开启" : "Cache-Safe 零前缀击穿";
+    csBtn.textContent = state.cacheMode === "cache_safe" ? "约束只加在末尾" : "约束放在首尾";
   }};
   syncCacheBtn();
   csBtn.addEventListener("click", () => {{
@@ -1299,15 +1301,13 @@ function initStaticControls() {{
     const label = document.createElement("label");
     label.className = "surgery-toggle";
     label.dataset.idx = String(idx);
-    const est = act.estimated_tokens_saved > 0
-      ? `预计释放 ${{act.estimated_tokens_saved.toLocaleString()}} tok`
-      : `影响 ${{act.affected_block_indices.length}} 个规则块`;
+    const names = ["去重与清理中断", "合并失败重试", "提醒关键约束", "精简冗长回执"];
     label.innerHTML = `
       <div class="surgery-toggle-top">
-        <span class="surgery-name">${{escapeHtml(act.label)}}</span>
+        <span class="surgery-name">${{names[idx] || escapeHtml(act.label)}}</span>
         <input type="checkbox" data-bit="${{idx}}" ${{state.bits[idx] === "1" ? "checked" : ""}} />
       </div>
-      <div class="surgery-impact">${{est}}</div>
+      <div class="surgery-impact"></div>
     `;
     const cb = label.querySelector("input");
     cb.addEventListener("change", () => {{
@@ -1320,6 +1320,8 @@ function initStaticControls() {{
 
   document.getElementById("presetAll").addEventListener("click", () => {{
     pushUndo();
+    state.cacheMode = "standard";
+    syncCacheBtn();
     state.bits = ["1", "1", "1", "1"];
     syncCheckboxes();
     renderDynamic();
@@ -1334,6 +1336,8 @@ function initStaticControls() {{
   }});
   document.getElementById("presetSafe").addEventListener("click", () => {{
     pushUndo();
+    state.cacheMode = "standard";
+    syncCacheBtn();
     state.bits = ["1", "0", "1", "0"];
     syncCheckboxes();
     renderDynamic();
@@ -1346,6 +1350,7 @@ function initStaticControls() {{
   }});
   document.getElementById("undoBtn").addEventListener("click", undoSurgery);
   document.addEventListener("keydown", (e) => {{
+    if (e.target.matches("input, textarea, [contenteditable]")) return;
     if ((e.ctrlKey || e.metaKey) && !e.altKey) {{
       const k = e.key.toLowerCase();
       if (k === "z" && !e.shiftKey) {{
@@ -1363,6 +1368,7 @@ function initStaticControls() {{
       document.querySelectorAll(".filter-btn").forEach(b => b.classList.remove("active"));
       btn.classList.add("active");
       state.blockFilter = btn.dataset.filter;
+      state.blockPage = 0;
       renderBlocks();
     }});
   }});
@@ -1374,23 +1380,19 @@ function initStaticControls() {{
     let out;
     if (fmt === "anthropic") out = toAnthropicExport(baseMsgs);
     else if (fmt === "responses") out = toResponsesExport(baseMsgs);
-    else {{
-      out = {{
-        schema: "context-mri/sanitized-messages/v1",
-        model: state.model,
-        cache_mode: state.cacheMode,
-        applied_surgeries: sim.applied_actions,
-        metrics: {{
-          original_tokens: sim.original_tokens,
-          cleaned_tokens: sim.cleaned_tokens,
-          tokens_saved: sim.tokens_saved,
-          reduction_pct: sim.reduction_pct,
-          health_score_before: sim.health_score_before,
-          health_score_after: sim.health_score_after,
-        }},
-        messages: baseMsgs,
-      }};
-    }}
+    else out = {{ schema: "context-mri/sanitized-messages/v1", model: state.model, messages: baseMsgs }};
+    const ce = computeDynamicCacheEcon(sim, state.model);
+    out.applied_surgeries = sim.applied_actions;
+    out.metrics = {{
+      original_tokens: sim.original_tokens, cleaned_tokens: sim.cleaned_tokens,
+      tokens_saved: sim.tokens_saved, reduction_pct: sim.reduction_pct,
+      signal_density_before: sim.signal_density_before, signal_density_after: sim.signal_density_after,
+      constraint_attention_before: sim.constraint_attention_before,
+      constraint_attention_after: sim.constraint_attention_after,
+      health_score_before: sim.health_score_before, health_score_after: sim.health_score_after,
+      dangling_calls_repaired: sim.dangling_calls_repaired, cache_mode: state.cacheMode,
+      cache_verdict: ce.verdict, break_even_turns: ce.breakEven
+    }};
     const blob = new Blob([JSON.stringify(out, null, 2)], {{ type: "application/json;charset=utf-8" }});
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
@@ -1399,7 +1401,7 @@ function initStaticControls() {{
     document.body.appendChild(a);
     a.click();
     a.remove();
-    URL.revokeObjectURL(url);
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
   }});
 }}
 
@@ -1412,7 +1414,8 @@ function syncCheckboxes() {{
 
 function renderAttentionCurve(sim) {{
   const svg = document.getElementById("attentionSvg");
-  const W = 1000, H = 196, padL = 42, padR = 14, padT = 18, padB = 26;
+  const W = Math.max(225, svg.clientWidth), H = 196, padL = 36, padR = 10, padT = 18, padB = 26;
+  svg.setAttribute("viewBox", `0 0 ${{W}} ${{H}}`);
   const plotW = W - padL - padR;
   const plotH = H - padT - padB;
   const xOf = p => padL + p * plotW;
@@ -1462,17 +1465,17 @@ function renderAttentionCurve(sim) {{
     ${{origConstraintDots}}
     ${{postConstraintDots}}
 
-    <text x="${{xOf(0.08)}}" y="${{padT + 14}}" text-anchor="middle" font-size="12" fill="var(--healthy)" font-family="var(--mono)">Primacy</text>
-    <text x="${{xOf(0.50)}}" y="${{padT + 14}}" text-anchor="middle" font-size="12" fill="var(--critical)" font-family="var(--mono)">Lost-in-the-Middle Trough (Heuristic)</text>
-    <text x="${{xOf(0.92)}}" y="${{padT + 14}}" text-anchor="middle" font-size="12" fill="var(--healthy)" font-family="var(--mono)">Recency</text>
+    <text x="${{xOf(0.08)}}" y="${{padT + 14}}" text-anchor="middle" font-size="14" fill="var(--healthy)" font-family="var(--mono)">开头</text>
+    <text x="${{xOf(0.50)}}" y="${{padT + 14}}" text-anchor="middle" font-size="14" fill="var(--critical)" font-family="var(--mono)">中段低谷（估算）</text>
+    <text x="${{xOf(0.92)}}" y="${{padT + 14}}" text-anchor="middle" font-size="14" fill="var(--healthy)" font-family="var(--mono)">结尾</text>
 
-    <text x="${{padL - 8}}" y="${{yOf(1.0) + 4}}" text-anchor="end" font-size="12" fill="var(--ink-muted)" font-family="var(--mono)">1.0</text>
-    <text x="${{padL - 8}}" y="${{yOf(0.5) + 4}}" text-anchor="end" font-size="12" fill="var(--ink-muted)" font-family="var(--mono)">0.5</text>
-    <text x="${{padL - 8}}" y="${{yOf(0.22) + 4}}" text-anchor="end" font-size="12" fill="var(--ink-muted)" font-family="var(--mono)">0.2</text>
+    <text x="${{padL - 8}}" y="${{yOf(1.0) + 4}}" text-anchor="end" font-size="14" fill="var(--ink-muted)" font-family="var(--mono)">1.0</text>
+    <text x="${{padL - 8}}" y="${{yOf(0.5) + 4}}" text-anchor="end" font-size="14" fill="var(--ink-muted)" font-family="var(--mono)">0.5</text>
+    <text x="${{padL - 8}}" y="${{yOf(0.22) + 4}}" text-anchor="end" font-size="14" fill="var(--ink-muted)" font-family="var(--mono)">0.2</text>
 
-    <text x="${{xOf(0)}}" y="${{H - 6}}" text-anchor="start" font-size="12" fill="var(--ink-muted)" font-family="var(--mono)">0%</text>
-    <text x="${{xOf(0.5)}}" y="${{H - 6}}" text-anchor="middle" font-size="12" fill="var(--ink-muted)" font-family="var(--mono)">50% Window Position</text>
-    <text x="${{xOf(1)}}" y="${{H - 6}}" text-anchor="end" font-size="12" fill="var(--ink-muted)" font-family="var(--mono)">100%</text>
+    <text x="${{xOf(0)}}" y="${{H - 6}}" text-anchor="start" font-size="14" fill="var(--ink-muted)" font-family="var(--mono)">0%</text>
+    <text x="${{xOf(0.5)}}" y="${{H - 6}}" text-anchor="middle" font-size="14" fill="var(--ink-muted)" font-family="var(--mono)">50%</text>
+    <text x="${{xOf(1)}}" y="${{H - 6}}" text-anchor="end" font-size="14" fill="var(--ink-muted)" font-family="var(--mono)">100%</text>
   `;
 }}
 
@@ -1493,10 +1496,7 @@ function renderBands(sim) {{
   beforeBand.querySelectorAll(".slice").forEach(el => {{
     el.addEventListener("click", () => {{
       const idx = Number(el.dataset.block);
-      state.selectedBlock = state.selectedBlock === idx ? null : idx;
-      renderDynamic();
-      const targetRow = document.querySelector(`[data-row-block="${{idx}}"]`);
-      if (targetRow) targetRow.scrollIntoView({{ behavior: "smooth", block: "nearest" }});
+      jumpToBlock(idx, true);
     }});
   }});
 
@@ -1520,23 +1520,56 @@ function renderBands(sim) {{
     `${{sim.cleaned_tokens.toLocaleString()}} tok (${{(100 - sim.reduction_pct).toFixed(1)}}%)`;
 }}
 
+function jumpToBlock(idx, toggle = false) {{
+  const position = MRI_DATA.blocks.findIndex(b => b.index === idx);
+  if (position < 0) return;
+  state.blockFilter = "all";
+  state.blockPage = Math.floor(position / PAGE_SIZE);
+  state.selectedBlock = toggle && state.selectedBlock === idx ? null : idx;
+  document.querySelectorAll(".filter-btn").forEach(b => b.classList.toggle("active", b.dataset.filter === "all"));
+  renderDynamic();
+  byId("blocksList").querySelector("[aria-expanded=true]")?.focus({{preventScroll:true}});
+  document.querySelector(`[data-row-block="${{idx}}"]`).scrollIntoView({{ block: "center" }});
+}}
+
+function pageItems(items, pagerId, pageKey, rerender) {{
+  const pager = document.getElementById(pagerId);
+  const maxPage = Math.max(0, Math.ceil(items.length / PAGE_SIZE) - 1);
+  if (state[pageKey] > maxPage) state[pageKey] = maxPage;
+  if (state[pageKey] < 0) state[pageKey] = 0;
+  const start = state[pageKey] * PAGE_SIZE;
+  const end = Math.min(start + PAGE_SIZE, items.length);
+  pager.hidden = items.length <= PAGE_SIZE;
+  if (!pager.hidden) {{
+    if (!pager.childElementCount) {{
+      pager.innerHTML = '<button type="button" class="btn">上一页</button><span role="status"></span><button type="button" class="btn">下一页</button>';
+      pager.firstElementChild.onclick = () => {{ state[pageKey]--; rerender(); }};
+      pager.lastElementChild.onclick = () => {{ state[pageKey]++; rerender(); }};
+    }}
+    pager.firstElementChild.disabled = start === 0;
+    pager.lastElementChild.disabled = end === items.length;
+    pager.querySelector("span").textContent = `${{start + 1}}–${{end}} / ${{items.length}}`;
+  }}
+  return items.slice(start, end);
+}}
+
 function renderFindings() {{
   const list = document.getElementById("findingsList");
-  document.getElementById("findingsHeading").textContent = `病理病灶清单 (${{MRI_DATA.findings.length}})`;
-  document.getElementById("wasteSummary").textContent = `总浪费 ${{MRI_DATA.meta.wasted_tokens.toLocaleString()}} tok`;
+  document.getElementById("findingsHeading").textContent = `诊断结果 (${{MRI_DATA.findings.length}})`;
+  document.getElementById("wasteSummary").textContent = `潜在冗余 ${{MRI_DATA.meta.wasted_tokens.toLocaleString()}} tok`;
 
   if (!MRI_DATA.findings.length) {{
-    list.innerHTML = `<div class="list-row">未检出明显病灶。</div>`;
+    list.innerHTML = `<div class="list-row">未检出明显风险。</div>`;
     return;
   }}
 
-  list.innerHTML = MRI_DATA.findings.slice(0, 60).map(f => {{
+  list.innerHTML = pageItems(MRI_DATA.findings, "findingsPager", "findingPage", renderFindings).map(f => {{
     const blkText = !f.block_indices.length
       ? "Global"
       : (f.block_indices.length === 1
         ? `#${{f.block_indices[0]}}`
         : `#${{f.block_indices[0]}}–#${{f.block_indices[f.block_indices.length - 1]}} (${{f.block_indices.length}} blocks)`);
-    const wasteBadge = f.wasted_tokens > 0 ? `<span class="num">-${{f.wasted_tokens.toLocaleString()}} tok</span>` : `<span class="num">Structural Risk</span>`;
+    const wasteBadge = f.wasted_tokens > 0 ? `<span class="num">-${{f.wasted_tokens.toLocaleString()}} tok</span>` : `<span class="num">结构风险</span>`;
     return `
       <div class="list-row" data-jump="${{f.block_indices[0] ?? 0}}">
         <div class="row-head">
@@ -1553,34 +1586,38 @@ function renderFindings() {{
   }}).join("");
 
   list.querySelectorAll("[data-jump]").forEach(row => {{
-    row.addEventListener("click", () => {{
-      const idx = Number(row.dataset.jump);
-      state.selectedBlock = idx;
-      state.blockFilter = "all";
-      document.querySelectorAll(".filter-btn").forEach(b => b.classList.toggle("active", b.dataset.filter === "all"));
-      renderDynamic();
-      const targetRow = document.querySelector(`[data-row-block="${{idx}}"]`);
-      if (targetRow) targetRow.scrollIntoView({{ behavior: "smooth", block: "center" }});
-    }});
+    bindRowKeys(row);
+    row.addEventListener("click", () => jumpToBlock(Number(row.dataset.jump)));
   }});
+}}
+
+function bindRowKeys(row) {{
+  row.setAttribute("role", "button");
+  row.tabIndex = 0;
+  row.onkeydown = e => {{
+    if (e.key === "Enter" || e.key === " ") {{ e.preventDefault(); row.click(); }}
+  }};
 }}
 
 function renderBlocks() {{
   const sim = currentSim();
   const container = document.getElementById("blocksList");
   const filtered = MRI_DATA.blocks.filter(b => {{
+    if (state.blockFilter === "changed") return (sim.dispositions[b.index] || "keep") !== "keep";
     if (state.blockFilter === "pathology") return b.pathologies.length > 0;
     if (state.blockFilter === "constraint") return b.has_constraint;
     if (state.blockFilter === "tool") return b.type === "tool_call" || b.type === "tool_result";
     return true;
   }});
 
-  container.innerHTML = filtered.slice(0, 120).map(b => {{
+  container.innerHTML = pageItems(filtered, "blocksPager", "blockPage", renderBlocks).map(b => {{
     const disp = sim.dispositions[String(b.index)] || "keep";
     const isSel = state.selectedBlock === b.index;
     const tagExtra = b.tool_name ? ` ${{escapeHtml(b.tool_name)}}${{b.tool_target ? "(" + escapeHtml(b.tool_target.slice(0, 38)) + ")" : ""}}` : "";
-    const detailText = (disp === "trimmed" && b.tc_ref !== null) ? MRI_DATA.text_pool[b.tc_ref] : MRI_DATA.text_pool[b.c_ref];
-    const detailHtml = isSel ? `<div class="block-detail">${{escapeHtml(detailText)}}</div>` : "";
+    const comparison = disp === "trimmed" && b.tc_ref !== null
+      ? `<div><strong>裁剪后预览</strong><div class="block-detail" tabindex="0">${{escapeHtml(MRI_DATA.text_pool[b.tc_ref])}}</div></div>` : "";
+    const detailHtml = isSel ? `<div class="message-detail"><div><strong>原文预览</strong><div class="block-detail" tabindex="0">${{escapeHtml(MRI_DATA.text_pool[b.c_ref])}}</div></div>${{comparison}}</div>` : "";
+    const status = {{keep:"保留", excised:"移除", collapsed:"合并", pinned_source:"提醒来源", trimmed:"精简"}}[disp];
     return `
       <div class="list-row ${{isSel ? "active-row" : ""}}" data-row-block="${{b.index}}">
         <div class="row-head">
@@ -1591,7 +1628,7 @@ function renderBlocks() {{
           <div style="display:flex;align-items:center;gap:8px;">
             <span class="num" style="font-size:12.5px;color:var(--ink-muted);">attn=${{b.attention.toFixed(2)}}</span>
             <span class="num" style="font-size:13px;font-weight:600;">${{b.tokens.toLocaleString()}} tok</span>
-            <span class="badge b-${{disp}}">${{disp.toUpperCase()}}</span>
+            <span class="badge b-${{disp}}">${{status || disp.toUpperCase()}}</span>
           </div>
         </div>
         <div class="block-preview">${{escapeHtml(b.preview)}}</div>
@@ -1600,11 +1637,16 @@ function renderBlocks() {{
     `;
   }}).join("");
 
+  if (!filtered.length) container.innerHTML = '<div class="list-row">没有符合条件的切片。</div>';
   container.querySelectorAll("[data-row-block]").forEach(row => {{
+    bindRowKeys(row);
+    row.setAttribute("aria-expanded", state.selectedBlock === Number(row.dataset.rowBlock));
     row.addEventListener("click", () => {{
       const idx = Number(row.dataset.rowBlock);
       state.selectedBlock = state.selectedBlock === idx ? null : idx;
-      renderDynamic();
+      renderBlocks();
+      renderBands(currentSim());
+      container.querySelector(`[data-row-block="${{idx}}"]`)?.focus({{preventScroll:true}});
     }});
   }});
 }}
@@ -1615,7 +1657,14 @@ function renderDynamic() {{
 
   document.querySelectorAll("#surgeryGrid .surgery-toggle").forEach(el => {{
     const idx = Number(el.dataset.idx);
-    el.classList.toggle("active", state.bits[idx] === "1");
+    const enabled = state.bits[idx] === "1";
+    el.classList.toggle("active", enabled);
+    const table = state.cacheMode === "cache_safe" ? MRI_DATA.matrix_cache_safe : MRI_DATA.matrix;
+    const other = table[state.bits.map((v,i) => i === idx ? (enabled ? "0" : "1") : v).join("")];
+    const diff = (other.cleaned_tokens - sim.cleaned_tokens) * (enabled ? 1 : -1);
+    el.querySelector(".surgery-impact").textContent = (enabled ? "" : "启用后") +
+      (diff ? (diff > 0 ? "减少 " : "增加 ") + Math.abs(diff).toLocaleString() + " Token" : "数量不变");
+
   }});
 
   document.getElementById("kpiTokens").textContent = sim.cleaned_tokens.toLocaleString();
@@ -1625,16 +1674,19 @@ function renderDynamic() {{
     tokDeltaEl.textContent = `-${{sim.tokens_saved.toLocaleString()}} tok (-${{sim.reduction_pct.toFixed(1)}}%)`;
   }} else if (sim.tokens_saved < 0) {{
     tokDeltaEl.className = "kpi-delta delta-warn";
-    tokDeltaEl.textContent = `+${{Math.abs(sim.tokens_saved).toLocaleString()}} tok (锚点开销)`;
+    const addTag = sim.applied_actions.includes("pin_constraints_to_edges") ? "锚点开销" : "协议补全";
+    tokDeltaEl.textContent = `+${{Math.abs(sim.tokens_saved).toLocaleString()}} tok (${{addTag}})`;
   }} else {{
     tokDeltaEl.className = "kpi-delta";
-    tokDeltaEl.textContent = `原始基线 ${{sim.original_tokens.toLocaleString()}} tok`;
+    tokDeltaEl.textContent = `原始输入 ${{sim.original_tokens.toLocaleString()}} tok`;
   }}
 
-  document.getElementById("kpiCost").textContent = fmtUsd(ce.netCached, true);
+  const costEl = document.getElementById("kpiCost");
+  costEl.textContent = fmtUsd(ce.netCached, true);
+  costEl.className = ce.netCached < 0 ? "kpi-value delta-bad" : (ce.netCached > 0 ? "kpi-value delta-good" : "kpi-value");
   const costDeltaEl = document.getElementById("kpiCostDelta");
-  costDeltaEl.className = ce.verdict === "CACHE_TRAP" ? "kpi-delta delta-bad" : (ce.netCached > 0 ? "kpi-delta delta-good" : "kpi-delta");
-  costDeltaEl.textContent = `未缓存理论 ${{fmtUsd(ce.uncachedTotal)}} (${{sim.projected_turns}}轮)`;
+  costDeltaEl.className = "kpi-delta";
+  costDeltaEl.textContent = `无缓存 ${{fmtUsd(ce.uncachedTotal, true)}} / ${{ce.turns}} 轮`;
 
   document.getElementById("kpiDensity").textContent = `${{(sim.signal_density_after * 100).toFixed(1)}}%`;
   const densEl = document.getElementById("kpiDensityDelta");
@@ -1653,31 +1705,9 @@ function renderDynamic() {{
   hEl.className = hDiff > 0 ? "kpi-delta delta-good" : (sim.health_score_after < 52 ? "kpi-delta delta-bad" : "kpi-delta");
   hEl.textContent = `原 ${{sim.health_score_before}} (${{hDiff >= 0 ? "+" : ""}}${{hDiff}} 分)`;
 
-  // KV Cache Economics Strip
-  const cacheBar = document.getElementById("cacheBar");
-  cacheBar.className = "cache-bar" + (ce.verdict === "CACHE_TRAP" ? " trap" : (ce.verdict === "CACHE_SAFE_IMMEDIATE" ? " safe" : ""));
-  const badgeCls = ce.verdict === "CACHE_TRAP" ? "b-critical" : (ce.verdict === "CACHE_SAFE_IMMEDIATE" || ce.verdict === "NET_WIN_FAST" ? "b-keep" : "b-medium");
-  const beLabel = ce.breakEven === null ? "无法回本" : `${{ce.breakEven}} 轮回本`;
-  const hitSrc = MRI_DATA.meta.telemetry_ground_truth ? "实测" : "稳态估算";
-  document.getElementById("cacheMetrics").innerHTML = `
-    <span class="badge ${{badgeCls}}">${{ce.verdict}}</span>
-    <span>KV 命中率 <strong>${{(ce.hit * 100).toFixed(1)}}%</strong> (${{hitSrc}})</span>
-    <span>前缀保活 <strong>${{ce.prefixPct.toFixed(1)}}%</strong></span>
-    <span>缓存重写罚金 <strong>${{fmtUsd(ce.penalty)}}</strong></span>
-    <span><strong>${{beLabel}}</strong></span>
-  `;
-  const explainMap = {{
-    NO_OP: "未执行手术，热前缀 100% 保持完整。",
-    CACHE_SAFE_IMMEDIATE: "零前缀击穿：系统前缀原封不动，仅尾部追加约束锚点，即时收益零罚金。",
-    NET_WIN_FAST: `改动块 #${{ce.firstMut}} 后仅需 ${{ce.breakEven}} 轮即摊销缓存重写代价，${{sim.projected_turns}} 轮净省 ${{fmtUsd(ce.netCached)}}。`,
-    AMORTIZES_IN_HORIZON: `改动块 #${{ce.firstMut}} 需连续再聊 ${{ce.breakEven}} 轮才能摊平缓存重建罚金，适合中长程延续会话。`,
-    CACHE_TRAP: `高缓存命中率下改动块 #${{ce.firstMut}} 会击穿 ${{ce.busted.toLocaleString()}} tok 热缓存，回本轮数超过剩余 ${{sim.projected_turns}} 轮；建议点“Cache-Safe 仅锚定禁令”。`,
-  }};
-  document.getElementById("cacheExplain").textContent = explainMap[ce.verdict] || "";
-
-  document.getElementById("surgeryNote").textContent = sim.notes.length
-    ? sim.notes.join("  |  ")
-    : "当前未启用任何手术，显示原始扫描态";
+  renderBudget(sim, ce);
+  const changes = Object.values(sim.dispositions).filter(d => d !== "keep").length;
+  byId("surgeryNote").textContent = `涉及 ${{changes}} 个原始块，处理 ${{sim.dangling_calls_repaired}} 个未闭合调用`;
 
   renderAttentionCurve(sim);
   renderBands(sim);
@@ -1696,7 +1726,9 @@ async function __bootMRI() {{
   state.bits = MRI_DATA.default_bits.split("");
   state.cacheMode = MRI_DATA.default_cache_mode || "standard";
   state.model = MRI_DATA.meta.model_name;
+  state.turns = MRI_DATA.meta.projected_turns ?? currentSim().projected_turns;
   initStaticControls();
+  initBudget();
   renderFindings();
   renderDynamic();
 }}
@@ -1713,11 +1745,13 @@ def write_html_report(
     *,
     default_actions: Optional[list[str]] = None,
     default_cache_mode: CacheModeLiteral = "standard",
+    projected_turns: Optional[int] = None,
 ) -> Path:
     """Atomically render and write the single-file interactive HTML report as UTF-8 without BOM."""
     html_text = render_html_report(
         report,
         default_actions=default_actions,
         default_cache_mode=default_cache_mode,
+        projected_turns=projected_turns,
     )
     return atomic_write_text(output_path, html_text)

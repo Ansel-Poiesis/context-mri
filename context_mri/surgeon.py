@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any, Iterable, Literal, Optional
 
 from .adapters.base import finalize_blocks
-from .analyzer import analyze_blocks, compute_attention_slots
+from .analyzer import _pair_tool_results, analyze_blocks
 from .cache_economics import compute_cache_economics
 from .io_utils import atomic_write_text
 from .models import (
@@ -101,6 +101,157 @@ def trim_verbose_text(
     return trimmed, max(0, orig_tok - new_tok)
 
 
+_DANGLING_STUB_TEXT = "[ContextMRI Repaired Dangling Call: execution interrupted before tool output was recorded.]"
+
+
+def repair_tool_blocks(
+    blocks: list[ContextBlock],
+    *,
+    model_name: str,
+) -> tuple[list[ContextBlock], int]:
+    """Structurally repair unclosed tool calls, colliding IDs, and orphan/late results on the block stream.
+
+    Returns `(repaired_blocks, stubbed_dangling_count)` so token counts, KV cache prefix economics,
+    and exported protocol messages share a single source of truth.
+    """
+    pairs = _pair_tool_results(blocks)[0]
+    paired_results = set(pairs.values())
+    reserved = {b.tool_call_id for b in blocks if b.block_type == "tool_call" and b.tool_call_id}
+
+    # Fast path: detect whether any structural repair is required at all
+    needs_repair = False
+    i = 0
+    n = len(blocks)
+    while i < n and not needs_repair:
+        blk = blocks[i]
+        if blk.block_type in {"assistant", "tool_call"}:
+            turn = blk.turn_index
+            used_ids: set[str] = set()
+            reply_idxs: list[int] = []
+            while i < n and blocks[i].turn_index == turn and blocks[i].block_type in {"assistant", "tool_call", "thinking"}:
+                cur = blocks[i]
+                if cur.block_type == "tool_call":
+                    cid = cur.tool_call_id or ""
+                    if not cid.strip() or cid in used_ids or i not in pairs:
+                        needs_repair = True
+                        break
+                    used_ids.add(cid)
+                    r_idx = pairs[i]
+                    reply_idxs.append(r_idx)
+                    r_blk = blocks[r_idx]
+                    tname = cur.tool_name or "tool"
+                    if r_blk.tool_name and r_blk.tool_name != tname:
+                        needs_repair = True
+                        break
+                i += 1
+            if not needs_repair and reply_idxs:
+                # Ensure replies are contiguous immediately after this assistant/tool_call group
+                sorted_r = sorted(reply_idxs)
+                if sorted_r[0] != i or sorted_r[-1] - sorted_r[0] + 1 != len(sorted_r):
+                    needs_repair = True
+                else:
+                    i = sorted_r[-1] + 1
+            continue
+        if blk.block_type == "tool_result" and i not in paired_results:
+            needs_repair = True
+            break
+        i += 1
+
+    if not needs_repair:
+        return blocks, 0
+
+    repaired: list[ContextBlock] = []
+    stubbed_count = 0
+    i = 0
+    while i < n:
+        blk = blocks[i]
+        if blk.block_type in {"assistant", "tool_call"}:
+            used_ids = set()
+            replies: dict[int, tuple[str, str]] = {}
+            dangling_here: list[tuple[str, str]] = []
+            turn = blk.turn_index
+
+            while i < n and blocks[i].turn_index == turn and blocks[i].block_type in {"assistant", "tool_call", "thinking"}:
+                cur = blocks[i]
+                if cur.block_type == "tool_call":
+                    call_id = cur.tool_call_id or ""
+                    if not call_id.strip() or call_id in used_ids:
+                        call_id = f"call_{i:03d}"
+                        while call_id in reserved or call_id in used_ids:
+                            call_id += "_"
+                    used_ids.add(call_id)
+                    tname = cur.tool_name or "tool"
+                    if call_id != cur.tool_call_id:
+                        repaired.append(cur.model_copy(update={"tool_call_id": call_id}))
+                    else:
+                        repaired.append(cur)
+                    if i in pairs:
+                        replies[pairs[i]] = (call_id, tname)
+                    else:
+                        dangling_here.append((call_id, tname))
+                else:
+                    repaired.append(cur)
+                i += 1
+
+            for idx in sorted(replies):
+                reply = blocks[idx]
+                call_id, tname = replies[idx]
+                updates: dict[str, Any] = {}
+                if reply.tool_call_id != call_id:
+                    updates["tool_call_id"] = call_id
+                if reply.tool_name and reply.tool_name != tname:
+                    updates["tool_name"] = tname
+                repaired.append(reply.model_copy(update=updates) if updates else reply)
+
+            for d_id, d_name in dangling_here:
+                repaired.append(
+                    ContextBlock(
+                        block_id="repair_stub",
+                        index=0,
+                        turn_index=turn,
+                        role="tool",
+                        block_type="tool_result",
+                        content=_DANGLING_STUB_TEXT,
+                        tokens=estimate_tokens(_DANGLING_STUB_TEXT, model=model_name),
+                        char_count=len(_DANGLING_STUB_TEXT),
+                        tool_name=d_name,
+                        tool_call_id=d_id,
+                        is_error=False,
+                        metadata={"surgery_origin": "repair_dangling_call", "explicit_is_error": False},
+                    )
+                )
+                stubbed_count += 1
+            continue
+
+        if blk.block_type == "tool_result":
+            if i not in paired_results:
+                label = blk.tool_name or "tool"
+                if blk.tool_call_id:
+                    label += f", id={blk.tool_call_id}"
+                wrapped = f"[Unpaired Tool Result: {label}]\n{blk.content}"
+                repaired.append(
+                    ContextBlock(
+                        block_id="repair_orphan",
+                        index=0,
+                        turn_index=blk.turn_index,
+                        role="assistant",
+                        block_type="assistant",
+                        content=wrapped,
+                        tokens=0,
+                        char_count=len(wrapped),
+                        timestamp=blk.timestamp,
+                        metadata={**blk.metadata, "surgery_origin": "repair_unpaired_result"},
+                    )
+                )
+            i += 1
+            continue
+
+        repaired.append(blk)
+        i += 1
+
+    return repaired, stubbed_count
+
+
 def blocks_to_openai_messages(
     blocks: list[ContextBlock],
     *,
@@ -110,13 +261,13 @@ def blocks_to_openai_messages(
 
     Guarantees:
     - Consecutive assistant text + tool_call blocks in the same turn are merged cleanly.
-    - Every `role="tool"` message strictly matches an active preceding `tool_call_id`.
-    - When `repair_dangling_calls=True`, any unclosed `tool_call` (common in interrupted real sessions)
-      is cleanly closed with a synthetic stub or dropped so OpenAI never throws HTTP 400.
+    - By default each call has exactly one adjacent reply or a synthetic interruption stub.
+    - With repairs disabled, preserve unmatched replies and duplicate IDs for replay diagnostics.
     """
-    replied_ids = {b.tool_call_id for b in blocks if b.block_type == "tool_result" and b.tool_call_id}
+    pairs = _pair_tool_results(blocks)[0] if repair_dangling_calls else {}
+    paired_results = set(pairs.values())
+    reserved = {b.tool_call_id for b in blocks if b.block_type == "tool_call" and b.tool_call_id}
     messages: list[dict[str, Any]] = []
-    active_call_ids: set[str] = set()
     repaired_count = 0
     i = 0
     n = len(blocks)
@@ -140,18 +291,28 @@ def blocks_to_openai_messages(
         if blk.block_type in {"assistant", "tool_call"}:
             text_parts: list[str] = []
             tool_calls: list[dict[str, Any]] = []
+            used_ids: set[str] = set()
+            replies: dict[int, tuple[str, str]] = {}
             dangling_here: list[tuple[str, str]] = []
             turn = blk.turn_index
+            start = i
 
             while i < n and blocks[i].turn_index == turn and blocks[i].block_type in {"assistant", "tool_call", "thinking"}:
                 cur = blocks[i]
+                # Raw replay must not merge a later assistant message into a pending call.
+                if not repair_dangling_calls and i != start and cur.starts_assistant_message:
+                    break
                 if cur.block_type == "assistant":
                     if cur.content.strip():
                         text_parts.append(cur.content)
                 elif cur.block_type == "tool_call":
-                    call_id = cur.tool_call_id or f"call_{cur.index:03d}"
+                    call_id = cur.tool_call_id or ""
+                    if repair_dangling_calls and (not call_id.strip() or call_id in used_ids):
+                        call_id = f"call_{i:03d}"
+                        while call_id in reserved or call_id in used_ids:
+                            call_id += "_"
+                    used_ids.add(call_id)
                     tname = cur.tool_name or "tool"
-                    has_reply = bool(cur.tool_call_id and cur.tool_call_id in replied_ids)
                     args_obj = cur.metadata.get("tool_input")
                     if isinstance(args_obj, dict):
                         args_str = json.dumps(args_obj, ensure_ascii=False, sort_keys=True)
@@ -164,8 +325,9 @@ def blocks_to_openai_messages(
                             "function": {"name": tname, "arguments": args_str},
                         }
                     )
-                    active_call_ids.add(call_id)
-                    if repair_dangling_calls and not has_reply:
+                    if i in pairs:
+                        replies[pairs[i]] = (call_id, tname)
+                    elif repair_dangling_calls:
                         dangling_here.append((call_id, tname))
                 i += 1
 
@@ -177,56 +339,58 @@ def blocks_to_openai_messages(
                 msg["tool_calls"] = tool_calls
             messages.append(msg)
 
-            # Immediately close dangling calls with synthetic tool stub so protocol stays 100% valid
+            # Keep parallel results in source order and contiguous even when an
+            # unrelated or duplicate result was recorded in the same batch.
+            for idx in sorted(replies):
+                reply = blocks[idx]
+                call_id, tname = replies[idx]
+                tool_msg = {"role": "tool", "tool_call_id": call_id, "content": reply.content}
+                if reply.tool_name:
+                    tool_msg["name"] = tname
+                messages.append(tool_msg)
+
             for d_id, d_name in dangling_here:
                 messages.append(
                     {
                         "role": "tool",
                         "tool_call_id": d_id,
                         "name": d_name,
-                        "content": "[ContextMRI Repaired Dangling Call: execution interrupted before tool output was recorded.]",
+                        "content": _DANGLING_STUB_TEXT,
                     }
                 )
                 repaired_count += 1
             continue
 
-        if blk.block_type == "tool_result":
-            cid = blk.tool_call_id or ""
-            if cid and cid in active_call_ids:
-                tool_msg: dict[str, Any] = {
-                    "role": "tool",
-                    "tool_call_id": cid,
-                    "content": blk.content,
-                }
+        if blk.block_type == "tool_result" and i not in paired_results:
+            if repair_dangling_calls:
+                # Preserve orphaned data without inventing another user instruction.
+                label = blk.tool_name or "tool"
+                if blk.tool_call_id:
+                    label += f", id={blk.tool_call_id}"
+                messages.append({"role": "assistant", "content": f"[Unpaired Tool Result: {label}]\n{blk.content}"})
+            else:
+                tool_msg = {"role": "tool", "tool_call_id": blk.tool_call_id or "", "content": blk.content}
                 if blk.tool_name:
                     tool_msg["name"] = blk.tool_name
                 messages.append(tool_msg)
-            else:
-                label = blk.tool_name or "tool"
-                messages.append(
-                    {
-                        "role": "user",
-                        "content": f"[Tool Result: {label}]\n{blk.content}",
-                    }
-                )
-            i += 1
-            continue
-
         i += 1
 
     return messages, repaired_count
 
 
-def blocks_to_anthropic_payload(blocks: list[ContextBlock], *, model_name: str) -> dict[str, Any]:
-    """Convert ContextBlocks into a strictly valid Anthropic Messages API payload.
+def blocks_to_anthropic_payload(
+    blocks: list[ContextBlock], *, model_name: str, repair_dangling_calls: bool = True
+) -> dict[str, Any]:
+    """Convert ContextBlocks into an Anthropic Messages API payload.
 
     Guarantees:
     - All system blocks move to top-level `system` with an ephemeral KV `cache_control` breakpoint.
     - ZERO `role="system"` entries inside `messages[]`.
     - Strict `user` / `assistant` alternation (consecutive same-role turns merged cleanly).
-    - Every `tool_use` has a matching `tool_result` in the immediately following `user` turn.
+    - By default, every `tool_use` has a matching `tool_result` in the immediately following `user` turn.
+      Disable repairs to diagnose the original pairing during A/B replay.
     """
-    openai_msgs, _ = blocks_to_openai_messages(blocks, repair_dangling_calls=True)
+    openai_msgs, _ = blocks_to_openai_messages(blocks, repair_dangling_calls=repair_dangling_calls)
     system_blocks: list[dict[str, Any]] = []
     anth_messages: list[dict[str, Any]] = []
 
@@ -263,7 +427,7 @@ def blocks_to_anthropic_payload(blocks: list[ContextBlock], *, model_name: str) 
                 c_blocks.append(
                     {
                         "type": "tool_use",
-                        "id": str(tc.get("id") or "toolu_000"),
+                        "id": tc["id"],
                         "name": str(fn.get("name") or "tool"),
                         "input": parsed_in if isinstance(parsed_in, dict) else {"value": parsed_in},
                     }
@@ -275,7 +439,7 @@ def blocks_to_anthropic_payload(blocks: list[ContextBlock], *, model_name: str) 
                 [
                     {
                         "type": "tool_result",
-                        "tool_use_id": str(m.get("tool_call_id") or "toolu_000"),
+                        "tool_use_id": m["tool_call_id"],
                         "content": str(m.get("content") or ""),
                     }
                 ],
@@ -298,9 +462,11 @@ def blocks_to_anthropic_payload(blocks: list[ContextBlock], *, model_name: str) 
     }
 
 
-def blocks_to_responses_payload(blocks: list[ContextBlock], *, model_name: str) -> dict[str, Any]:
-    """Convert ContextBlocks into an OpenAI Responses API payload (`instructions` + `input[]`)."""
-    openai_msgs, _ = blocks_to_openai_messages(blocks, repair_dangling_calls=True)
+def blocks_to_responses_payload(
+    blocks: list[ContextBlock], *, model_name: str, repair_dangling_calls: bool = True
+) -> dict[str, Any]:
+    """Build a Responses payload, optionally retaining unpaired items for A/B diagnostics."""
+    openai_msgs, _ = blocks_to_openai_messages(blocks, repair_dangling_calls=repair_dangling_calls)
     instructions_parts: list[str] = []
     items: list[dict[str, Any]] = []
 
@@ -333,7 +499,7 @@ def blocks_to_responses_payload(blocks: list[ContextBlock], *, model_name: str) 
                 items.append(
                     {
                         "type": "function_call",
-                        "call_id": str(tc.get("id") or "fc_000"),
+                        "call_id": tc["id"],
                         "name": str(fn.get("name") or "tool"),
                         "arguments": str(fn.get("arguments") or "{}"),
                     }
@@ -342,7 +508,7 @@ def blocks_to_responses_payload(blocks: list[ContextBlock], *, model_name: str) 
             items.append(
                 {
                     "type": "function_call_output",
-                    "call_id": str(m.get("tool_call_id") or "fc_000"),
+                    "call_id": m["tool_call_id"],
                     "output": str(m.get("content") or ""),
                 }
             )
@@ -385,19 +551,28 @@ def apply_surgery(
 
     # 1. Identify excision indices from stale_tool_bloat (+ dangling calls when pruning)
     excised_indices: set[int] = set()
+    excised_dangling = 0
     if "prune_stale_tools" in selected_set:
         for f in report.findings:
-            if f.pathology_type in {"stale_tool_bloat", "dangling_tool_call"}:
+            if f.pathology_type == "stale_tool_bloat":
                 excised_indices.update(f.block_indices)
-        call_ids_excised = {
-            blocks[i].tool_call_id
-            for i in excised_indices
-            if 0 <= i < len(blocks) and blocks[i].tool_call_id
-        }
-        if call_ids_excised:
-            for b in blocks:
-                if b.tool_call_id in call_ids_excised:
-                    excised_indices.add(b.index)
+            elif f.pathology_type == "dangling_tool_call":
+                # A late receipt is evidence, not a result available at the time of
+                # the call. Keep both in source order, with an interruption stub.
+                paired = set(_pair_tool_results(blocks)[0].values())
+                orphan_at = {
+                    b.tool_call_id: b.index for b in blocks
+                    if b.block_type == "tool_result" and b.tool_call_id and b.index not in paired
+                }
+                for idx in f.block_indices:
+                    cid = blocks[idx].tool_call_id
+                    if cid and orphan_at.get(cid, -1) > idx:
+                        action_notes.append(f"保留调用 #{idx} 和后到的独立回执，未跨消息补配。")
+                        continue
+                    excised_indices.add(idx)
+                    excised_dangling += 1
+        # Findings already contain both indices of each stale pair. Expanding by
+        # raw call ID here would also delete later calls that reused the same ID.
         for i in excised_indices:
             dispositions[i] = "excised"
         if excised_indices:
@@ -423,10 +598,9 @@ def apply_surgery(
             tools = ", ".join(f.evidence.get("tools") or ["tool"])
             attempts = f.evidence.get("attempts") or len(target_idxs)
             sample_err = f.evidence.get("sample_error") or "repeated tool failure"
-            digest_text = (
-                f"[ContextMRI Collapsed Retry Spiral] 工具 {tools} 连续失败 {attempts} 次"
-                f"（典型报错：{sample_err}）。中间失败堆栈与无效重试已折叠，请直接基于已修正参数继续执行。"
-            )
+            last_err = f.evidence.get("last_error")
+            detail = f"{sample_err}；末次：{last_err}" if last_err and last_err != sample_err else sample_err
+            digest_text = f"[ContextMRI Collapsed Retry Spiral] 工具 {tools} 连续失败 {attempts} 次（报错：{detail}）。"
             anchor = blocks[first_idx]
             spiral_first_to_digest[first_idx] = ContextBlock(
                 block_id="digest",
@@ -562,7 +736,8 @@ def apply_surgery(
                 f"将 {len(buried_constraints)} 条中段深埋禁令双端锚定至首部系统槽与尾部近因区。"
             )
 
-    cleaned_blocks = finalize_blocks(new_raw_blocks, model_name=model_name, reuse_existing=True)
+    repaired_raw_blocks, stubbed_dangling = repair_tool_blocks(new_raw_blocks, model_name=model_name)
+    cleaned_blocks = finalize_blocks(repaired_raw_blocks, model_name=model_name, reuse_existing=True)
     if buried_constraints and cleaned_blocks:
         edge_indices = [len(cleaned_blocks) - 1]
         if primacy_mutated:
@@ -604,17 +779,12 @@ def apply_surgery(
 
     if skip_messages:
         cleaned_messages: list[dict[str, Any]] = []
-        stubbed_dangling = 0
     else:
-        cleaned_messages, stubbed_dangling = blocks_to_openai_messages(
+        cleaned_messages, extra_stubbed = blocks_to_openai_messages(
             post_report.blocks,
             repair_dangling_calls=True,
         )
-    excised_dangling = sum(
-        1
-        for i in excised_indices
-        if 0 <= i < len(blocks) and blocks[i].tool_call_id in set(report.dangling_tool_call_ids)
-    )
+        stubbed_dangling += extra_stubbed
     repaired_dangling = stubbed_dangling + excised_dangling
     if stubbed_dangling > 0:
         action_notes.append(f"自动闭合 {stubbed_dangling} 个悬挂未配对 tool_call，消除重放 HTTP 400 风险。")
@@ -745,7 +915,7 @@ def build_export_payload(
         "model": result.model_name,
         "applied_surgeries": result.applied_actions,
         "metrics": base_metrics,
-        "messages": result.cleaned_messages,
+        "messages": result.cleaned_messages or blocks_to_openai_messages(result.cleaned_blocks)[0],
     }
 
 

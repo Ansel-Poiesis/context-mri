@@ -107,6 +107,7 @@ class AnthropicJsonlAdapter(TraceAdapter):
         blocks: list[ContextBlock],
     ) -> None:
         norm_role = role if role in {"system", "developer", "user", "assistant", "tool"} else "user"
+        start = len(blocks)
 
         if isinstance(content, str):
             text = content.strip()
@@ -114,9 +115,7 @@ class AnthropicJsonlAdapter(TraceAdapter):
                 return
             btype = "system" if norm_role in {"system", "developer"} else ("assistant" if norm_role == "assistant" else "user")
             blocks.append(build_block(role=norm_role, block_type=btype, content=text, turn_index=turn_index, timestamp=timestamp))
-            return
-
-        if isinstance(content, list):
+        elif isinstance(content, list):
             for item in content:
                 if isinstance(item, str):
                     if item.strip():
@@ -192,12 +191,14 @@ class AnthropicJsonlAdapter(TraceAdapter):
                             metadata={"_raw_payload_for_tokens": item, "has_image": True},
                         )
                     )
-            return
+        else:
+            rendered = flatten_content_text(content).strip()
+            if rendered:
+                btype = "assistant" if norm_role == "assistant" else "user"
+                blocks.append(build_block(role=norm_role, block_type=btype, content=rendered, turn_index=turn_index, timestamp=timestamp))
 
-        rendered = flatten_content_text(content).strip()
-        if rendered:
-            btype = "assistant" if norm_role == "assistant" else "user"
-            blocks.append(build_block(role=norm_role, block_type=btype, content=rendered, turn_index=turn_index, timestamp=timestamp))
+        if norm_role == "assistant" and len(blocks) > start:
+            blocks[start].starts_assistant_message = True
 
     @staticmethod
     def _ingest_anthropic_usage(usage: Any, telemetry: dict[str, Any]) -> None:

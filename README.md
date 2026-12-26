@@ -43,6 +43,20 @@ Long-horizon AI coding and ops agents (**Claude Code**, **Codex CLI**, **Gemini 
 
 ---
 
+## Check Remaining Turns Before Pruning
+
+Generate an offline interactive report from the working tree:
+
+```bash
+python -m context_mri surgery examples/bloated_agent_session.jsonl --turns 1 --html session.html
+```
+
+Open the report and switch between 1 turn and 20 turns first. Adjust the cache hit rate or pricing model on the same trace to see whether per-turn input savings recover the first prefix-rewrite penalty. Zero remaining turns incurs no rebuild fee. The dashed line marks break-even; click the curve or use arrow keys to pick a turn count. Switching models updates built-in reference rates only while keeping tokens from the original analysis. Costs, health scores, and position risks are estimates.
+
+Use the **"Changed only"** filter to expand trimmed outputs and verify evidence you need to keep. The four toggles report marginal token impact holding the other toggles constant. Appending constraints at the tail alone preserves the prefix, while enabling other edits may still rewrite it. Turning off all pruning still closes dangling calls on export, and the budget card reflects the real stub cost and prefix impact. Results arriving after a user turn stay in place and are marked unpaired.
+
+**Reports contain complete messages.** Previews are clipped while exports reference deduplicated complete messages so long sessions stay lossless. Run with `--redact` before sharing, and manually inspect raw text and tool arguments. Built-in pricing, offline format validation, and retention tests do not prove provider billing, live request success, or answer quality.
+
 ## Visual Tour (100% Offline, Zero-CDN, Light & Dark Adaptive)
 
 <picture>
@@ -100,9 +114,9 @@ flowchart LR
 
 | Workload | Format | Tokens (Before -> After) | Health | Protocol Pairing (OAI / Anth / Resp) | KV Cache Hit | Cache Verdict (Break-Even) |
 | --- | --- | --- | --- | --- | ---: | --- |
-| 20-Turn Billing Audit (Claude Code) | `anthropic_jsonl` | 10,575 -> 4,258 (-59.7%) | 40 -> 98 | True->True / True / True | 85.0% | `NET_WIN_FAST` (3t) |
-| ChaosLLM Attack Trace (OpenAI) | `openai_trace` | 3,495 -> 1,658 (-52.6%) | 46 -> 100 | True->True / True / True | 85.0% | `NET_WIN_FAST` (2t) |
-| Interrupted Codex CLI (96.5% Cache Hit) | `openai_trace` | 550 -> 262 (-52.4%) | 44 -> 99 | **False->True** / True / True | 96.1% | `AMORTIZES_IN_HORIZON` (5t) |
+| 20-Turn Billing Audit (Claude Code) | `anthropic_jsonl` | 10,575 -> 4,296 (-59.4%) | 40 -> 98 | True->True / True / True | 85.0% | `NET_WIN_FAST` (3t) |
+| ChaosLLM Attack Trace (OpenAI) | `openai_trace` | 3,495 -> 1,670 (-52.2%) | 47 -> 100 | True->True / True / True | 85.0% | `NET_WIN_FAST` (2t) |
+| Interrupted Codex CLI (96.5% Cache Hit) | `openai_trace` | 550 -> 240 (-56.4%) | 44 -> 99 | **False->True** / True / True | 96.1% | `AMORTIZES_IN_HORIZON` (4t) |
 
 ### 3. MCP Schema Tax & Real-World Dogfooding
 
@@ -205,7 +219,7 @@ context-mri mcp
 ## Development & Verification
 
 ```bash
-# Run full unit & integration test suite (59 tests, 0 warnings)
+# Run full unit & integration test suite (117 tests, 0 warnings)
 python -B -X utf8 -W error::ResourceWarning -m unittest discover -s tests -v
 
 # Regenerate reproducible benchmark report (docs/BENCHMARKS.md)

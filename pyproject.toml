@@ -54,4 +54,5 @@ context-mri = "context_mri.cli:app"
 include = ["context_mri*"]
 
 [tool.setuptools.package-data]
+"context_mri" = ["report_ui/*.css", "report_ui/*.js"]
 "context_mri.data" = ["*.jsonl"]
