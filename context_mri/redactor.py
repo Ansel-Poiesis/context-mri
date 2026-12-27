@@ -5,7 +5,7 @@ from __future__ import annotations
 import functools
 import os
 import re
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
@@ -308,7 +308,10 @@ def safe_display_source(path_or_str: str) -> str:
         return "session"
     if "://" in raw:
         return redact_url(raw)
-    name = Path(raw).name or raw
+    if "\\" in raw or (len(raw) >= 2 and raw[1] == ":" and raw[0].isalpha()):
+        name = PureWindowsPath(raw).name or raw
+    else:
+        name = Path(raw).name or raw
     cleaned, _ = redact_text(name)
     return cleaned
 

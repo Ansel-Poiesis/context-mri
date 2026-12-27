@@ -725,6 +725,9 @@ class TestV4MCPAuditorSecurity(unittest.TestCase):
 
         class _RedirectingMCPHandler(http.server.BaseHTTPRequestHandler):
             def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length", "0") or 0)
+                if length > 0:
+                    self.rfile.read(length)
                 if self.path == "/huge":
                     body = b"{" + b" " * 10000 + b"}"
                     self.send_response(200)
@@ -735,6 +738,7 @@ class TestV4MCPAuditorSecurity(unittest.TestCase):
                     return
                 self.send_response(302)
                 self.send_header("Location", f"http://127.0.0.1:{target_port}/latest/meta-data/iam/")
+                self.send_header("Content-Length", "0")
                 self.end_headers()
 
             def log_message(self, format: str, *args: object) -> None:
