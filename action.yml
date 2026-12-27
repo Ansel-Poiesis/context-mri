@@ -43,31 +43,49 @@ runs:
   steps:
     - name: Install ContextMRI
       shell: bash
-      run: pip install --quiet "${{ github.action_path }}"
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+      run: pip install --quiet "$ACTION_PATH"
     - name: Run MCP Schema CI Gate
       shell: bash
+      env:
+        INPUT_TOOLS_JSON: ${{ inputs.tools-json }}
+        INPUT_SCHEMA_DIR: ${{ inputs.schema-dir }}
+        INPUT_STDIO_COMMAND: ${{ inputs.stdio-command }}
+        INPUT_DIFF_BASELINE: ${{ inputs.diff-baseline }}
+        INPUT_MAX_SCHEMA_TOKENS: ${{ inputs.max-schema-tokens }}
+        INPUT_MAX_COLLISIONS: ${{ inputs.max-collisions }}
+        INPUT_MIN_HEALTH: ${{ inputs.min-health }}
+        INPUT_HTML_OUT: ${{ inputs.html-out }}
+        INPUT_SARIF_OUT: ${{ inputs.sarif-out }}
       run: |
+        set -euo pipefail
         ARGS=(
-          "--max-schema-tokens" "${{ inputs.max-schema-tokens }}"
-          "--max-collisions" "${{ inputs.max-collisions }}"
-          "--min-health" "${{ inputs.min-health }}"
+          "--max-schema-tokens" "$INPUT_MAX_SCHEMA_TOKENS"
+          "--max-collisions" "$INPUT_MAX_COLLISIONS"
+          "--min-health" "$INPUT_MIN_HEALTH"
         )
-        if [[ -n "${{ inputs.html-out }}" ]]; then
-          ARGS+=("--html" "${{ inputs.html-out }}")
+        if [[ -n "$INPUT_HTML_OUT" ]]; then
+          ARGS+=("--html" "$INPUT_HTML_OUT")
         fi
-        if [[ -n "${{ inputs.sarif-out }}" ]]; then
-          ARGS+=("--sarif" "${{ inputs.sarif-out }}")
+        if [[ -n "$INPUT_SARIF_OUT" ]]; then
+          ARGS+=("--sarif" "$INPUT_SARIF_OUT")
         fi
-        if [[ -n "${{ inputs.tools-json }}" ]]; then
-          python -B -X utf8 -m context_mri audit-mcp --tools-json "${{ inputs.tools-json }}" "${ARGS[@]}"
-        elif [[ -n "${{ inputs.schema-dir }}" ]]; then
-          python -B -X utf8 -m context_mri audit-mcp --schema-dir "${{ inputs.schema-dir }}" "${ARGS[@]}"
-        elif [[ -n "${{ inputs.stdio-command }}" ]]; then
-          python -B -X utf8 -m context_mri audit-mcp "${ARGS[@]}" -- ${{ inputs.stdio-command }}
+        if [[ -n "$INPUT_TOOLS_JSON" ]]; then
+          python -B -X utf8 -m context_mri audit-mcp --tools-json "$INPUT_TOOLS_JSON" "${ARGS[@]}"
+        elif [[ -n "$INPUT_SCHEMA_DIR" ]]; then
+          python -B -X utf8 -m context_mri audit-mcp --schema-dir "$INPUT_SCHEMA_DIR" "${ARGS[@]}"
+        elif [[ -n "$INPUT_STDIO_COMMAND" ]]; then
+          mapfile -t STDIO_CMD < <(python -B -X utf8 -c 'import os, shlex; [print(tok) for tok in shlex.split(os.environ["INPUT_STDIO_COMMAND"])]')
+          if (( ${#STDIO_CMD[@]} == 0 )); then
+            echo "stdio-command is empty after parsing"
+            exit 1
+          fi
+          python -B -X utf8 -m context_mri audit-mcp "${ARGS[@]}" -- "${STDIO_CMD[@]}"
         else
           echo "Provide one of: tools-json, schema-dir, or stdio-command"
           exit 1
         fi
-        if [[ -n "${{ inputs.diff-baseline }}" && -n "${{ inputs.tools-json }}" ]]; then
-          python -B -X utf8 -m context_mri diff "${{ inputs.diff-baseline }}" "${{ inputs.tools-json }}" --mcp --fail-on-regression
+        if [[ -n "$INPUT_DIFF_BASELINE" && -n "$INPUT_TOOLS_JSON" ]]; then
+          python -B -X utf8 -m context_mri diff "$INPUT_DIFF_BASELINE" "$INPUT_TOOLS_JSON" --mcp --fail-on-regression
         fi

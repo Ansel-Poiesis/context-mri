@@ -1,4 +1,4 @@
-"""Zero-proxy real-time agent session watcher (`context-mri watch`).
+"""Zero-proxy real-time agent session watcher (`context-mri watch`) & SSE directory delta helper (v4.0).
 
 Tails an active Codex CLI / Claude Code / OpenAI JSONL file via lightweight `(mtime_ns, size)` polling
 and surfaces live health score, token burn velocity, KV cache hit rate, dangling call alerts, and
@@ -8,10 +8,12 @@ actionable prune-vs-hold guidance without any invasive MITM SSL proxy.
 from __future__ import annotations
 
 import json
+import os
 import time
+from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional, Union
 
 from pydantic import BaseModel
 from rich.console import Console
@@ -21,7 +23,20 @@ from rich.table import Table
 
 from .analyzer import analyze_trace
 from .discover import discover_local_sessions
+from .redactor import redact_report, redact_text, safe_display_source
 from .surgeon import ALL_SURGERY_ACTIONS, apply_surgery
+
+_IS_JUNCTION = getattr(os.path, "isjunction", lambda _p: False)
+
+
+def _resolve_within_root(candidate: Union[str, Path], root_real: Path) -> Optional[Path]:
+    """Return `realpath(candidate)` iff it stays strictly inside `root_real`, else `None`."""
+    try:
+        cand_real = Path(os.path.realpath(str(candidate)))
+        cand_real.relative_to(root_real)
+        return cand_real
+    except (OSError, ValueError):
+        return None
 
 
 class WatchSnapshot(BaseModel):
@@ -44,14 +59,147 @@ class WatchSnapshot(BaseModel):
     recommended_action: str  # HOLD_CACHE_WARM | CACHE_SAFE_ANCHOR | COMPACT_NOW | REPAIR_DANGLING
 
 
+def poll_directory_changes(
+    roots: Sequence[Union[str, Path]],
+    prev_index: Mapping[str, tuple[int, int]],
+    *,
+    extensions: tuple[str, ...] = (".jsonl", ".json"),
+    recursive: bool = True,
+    max_files: int = 500,
+    redact: bool = False,
+) -> tuple[dict[str, tuple[int, int]], list[dict[str, Any]]]:
+    """Compute a lightweight `(mtime_ns, size)` index and structured created/modified/deleted delta events."""
+    ext_set = {e.lower() for e in extensions}
+    current: dict[str, tuple[int, int]] = {}
+
+    def _record_file(fp: Path, *, root_real: Optional[Path] = None) -> None:
+        if len(current) >= max_files:
+            return
+        if ext_set and fp.suffix.lower() not in ext_set:
+            return
+        fp_str = str(fp)
+        if root_real is not None:
+            if os.path.islink(fp_str) or _IS_JUNCTION(fp_str):
+                return
+            if _resolve_within_root(fp_str, root_real) is None:
+                return
+        try:
+            st = fp.stat()
+        except OSError:
+            return
+        if not os.path.isfile(fp):
+            return
+        current[fp_str] = (st.st_mtime_ns, st.st_size)
+
+    for raw_root in roots:
+        if len(current) >= max_files:
+            break
+        root = Path(raw_root)
+        if not root.exists():
+            continue
+        if root.is_file():
+            _record_file(root)
+            continue
+        if not root.is_dir():
+            continue
+        try:
+            root_real = Path(os.path.realpath(str(root)))
+        except OSError:
+            continue
+        if not root_real.is_dir():
+            continue
+        if recursive:
+            visited_dirs: set[str] = {os.path.normcase(str(root_real))}
+            for dirpath, dirnames, filenames in os.walk(str(root), followlinks=False, onerror=lambda _e: None):
+                safe_dirs: list[str] = []
+                for dname in dirnames:
+                    full = os.path.join(dirpath, dname)
+                    if os.path.islink(full) or _IS_JUNCTION(full):
+                        continue
+                    sub_real = _resolve_within_root(full, root_real)
+                    if sub_real is None:
+                        continue
+                    norm_sub = os.path.normcase(str(sub_real))
+                    if norm_sub in visited_dirs:
+                        continue
+                    visited_dirs.add(norm_sub)
+                    safe_dirs.append(dname)
+                dirnames[:] = safe_dirs
+
+                for fname in filenames:
+                    if len(current) >= max_files:
+                        break
+                    _record_file(Path(dirpath) / fname, root_real=root_real)
+                if len(current) >= max_files:
+                    break
+        else:
+            try:
+                with os.scandir(root) as it:
+                    for entry in it:
+                        if len(current) >= max_files:
+                            break
+                        if entry.is_symlink() or _IS_JUNCTION(entry.path):
+                            continue
+                        if entry.is_file(follow_symlinks=False):
+                            _record_file(Path(entry.path), root_real=root_real)
+            except OSError:
+                continue
+
+    events: list[dict[str, Any]] = []
+    for path_str in sorted(current):
+        mtime_ns, size = current[path_str]
+        disp_path = safe_display_source(path_str) if redact else path_str
+        disp_name = redact_text(Path(path_str).name)[0] if redact else Path(path_str).name
+        prev = prev_index.get(path_str)
+        if prev is None:
+            events.append(
+                {
+                    "event": "created",
+                    "path": disp_path,
+                    "name": disp_name,
+                    "mtime_ns": mtime_ns,
+                    "size": size,
+                }
+            )
+        elif prev != (mtime_ns, size):
+            events.append(
+                {
+                    "event": "modified",
+                    "path": disp_path,
+                    "name": disp_name,
+                    "mtime_ns": mtime_ns,
+                    "size": size,
+                    "prev_size": prev[1],
+                    "delta_bytes": size - prev[1],
+                }
+            )
+
+    for path_str in sorted(prev_index):
+        if path_str not in current:
+            disp_path = safe_display_source(path_str) if redact else path_str
+            disp_name = redact_text(Path(path_str).name)[0] if redact else Path(path_str).name
+            events.append(
+                {
+                    "event": "deleted",
+                    "path": disp_path,
+                    "name": disp_name,
+                }
+            )
+
+    return current, events
+
+
 def evaluate_watch_snapshot(
     trace_path: Path,
     *,
     prev_tokens: Optional[int] = None,
     model_override: Optional[str] = None,
+    redact: bool = False,
 ) -> WatchSnapshot:
     """Compute one live diagnostic & KV-cache actionability snapshot for an active trace file."""
     rep = analyze_trace(trace_path, model_override=model_override)
+    if redact:
+        rep, _ = redact_report(rep)
     surg = apply_surgery(rep, list(ALL_SURGERY_ACTIONS), cache_mode="standard")
     ce = surg.cache_economics
 
@@ -67,10 +215,13 @@ def evaluate_watch_snapshot(
         action = "HOLD_CACHE_WARM"
 
     delta = (rep.total_tokens - prev_tokens) if prev_tokens is not None else 0
+    display_trace_path = safe_display_source(str(trace_path)) if redact else str(trace_path)
+    display_session_id = redact_text(rep.session_id)[0] if redact else rep.session_id
+
     return WatchSnapshot(
         timestamp_utc=datetime.now(tz=timezone.utc).strftime("%H:%M:%S UTC"),
-        trace_path=str(trace_path),
-        session_id=rep.session_id,
+        trace_path=display_trace_path,
+        session_id=display_session_id,
         model_name=rep.model_name,
         total_turns=rep.total_turns,
         total_blocks=rep.total_blocks,
@@ -125,6 +276,7 @@ def run_watch_loop(
     once: bool = False,
     json_stream: bool = False,
     model_override: Optional[str] = None,
+    redact: bool = False,
     console: Optional[Console] = None,
 ) -> Optional[WatchSnapshot]:
     """Watch an active trace file live (or emit a single snapshot when `once=True`)."""
@@ -134,7 +286,7 @@ def run_watch_loop(
         raise FileNotFoundError("No trace file provided or discovered locally. Pass TRACE_PATH or --latest.")
 
     if once:
-        snap = evaluate_watch_snapshot(target, model_override=model_override)
+        snap = evaluate_watch_snapshot(target, model_override=model_override, redact=redact)
         if json_stream:
             print(json.dumps(snap.model_dump(mode="json"), ensure_ascii=False))
         else:
@@ -155,14 +307,19 @@ def run_watch_loop(
                 st = target.stat()
                 sig = (target, st.st_mtime_ns, st.st_size)
                 if sig != prev_sig:
-                    snap = evaluate_watch_snapshot(target, prev_tokens=prev_tokens, model_override=model_override)
+                    snap = evaluate_watch_snapshot(
+                        target,
+                        prev_tokens=prev_tokens,
+                        model_override=model_override,
+                        redact=redact,
+                    )
                     prev_tokens = snap.total_tokens
                     prev_sig = sig
                     last_snap = snap
                     print(json.dumps(snap.model_dump(mode="json"), ensure_ascii=False), flush=True)
                 time.sleep(max(0.3, interval))
         else:
-            initial = evaluate_watch_snapshot(target, model_override=model_override)
+            initial = evaluate_watch_snapshot(target, model_override=model_override, redact=redact)
             st0 = target.stat()
             prev_sig = (target, st0.st_mtime_ns, st0.st_size)
             prev_tokens = initial.total_tokens
@@ -177,7 +334,12 @@ def run_watch_loop(
                     st = target.stat()
                     sig = (target, st.st_mtime_ns, st.st_size)
                     if sig != prev_sig:
-                        snap = evaluate_watch_snapshot(target, prev_tokens=prev_tokens, model_override=model_override)
+                        snap = evaluate_watch_snapshot(
+                            target,
+                            prev_tokens=prev_tokens,
+                            model_override=model_override,
+                            redact=redact,
+                        )
                         prev_tokens = snap.total_tokens
                         prev_sig = sig
                         last_snap = snap

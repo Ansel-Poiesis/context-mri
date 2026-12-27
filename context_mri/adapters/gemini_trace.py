@@ -1,9 +1,11 @@
 """Google Gemini API / Vertex AI / Gemini CLI trace adapter.
 
 Supports:
-1. Gemini GenerateContent JSON (`{"systemInstruction": ..., "contents": [{"role": "user"|"model", "parts": [...]}]}`)
-2. Gemini CLI / session JSONL transcripts (`{"role": "user"|"model", "parts": [...]}` or `{"messages": [...]}` with `functionCall` / `functionResponse`).
-3. Ground-truth `usageMetadata` extraction (`promptTokenCount`, `cachedContentTokenCount`, `candidatesTokenCount`).
+1. Gemini GenerateContent JSON (`{"systemInstruction": ..., "contents": [...], "candidates": [...], "usageMetadata": {...}}`)
+2. Gemini CLI / session JSONL transcripts (`{"role": "user"|"model", "parts": [...]}` or `{"candidates": [...]}`)
+   with `thought: true`, `thoughtSignature`, `functionCall`, and `functionResponse`.
+3. Ground-truth `usageMetadata` extraction (`promptTokenCount`, `cachedContentTokenCount`,
+   `candidatesTokenCount`, `thoughtsTokenCount`) + per-call `CallUsageSample` series.
 """
 
 from __future__ import annotations
@@ -15,14 +17,17 @@ from typing import Any, Optional
 from .base import (
     ParsedTrace,
     TraceAdapter,
+    append_call_usage_sample,
     build_block,
     classify_tool_call,
     detect_error_signal,
     finalize_blocks,
     flatten_content_text,
     parse_json_args,
+    safe_int,
 )
 from ..models import ContextBlock
+from ..tokenizer import estimate_tokens
 
 
 class GeminiTraceAdapter(TraceAdapter):
@@ -41,6 +46,16 @@ class GeminiTraceAdapter(TraceAdapter):
                     score = max(score, 0.96)
                 elif has_parts:
                     score = max(score, 0.88)
+            candidates = data.get("candidates")
+            if isinstance(candidates, list) and candidates:
+                has_cand_parts = any(
+                    isinstance(c, dict)
+                    and isinstance(c.get("content"), dict)
+                    and isinstance(c["content"].get("parts"), list)
+                    for c in candidates[:5]
+                )
+                if has_cand_parts:
+                    score = max(score, 0.95)
 
         if lines:
             gem_hits = 0
@@ -53,7 +68,7 @@ class GeminiTraceAdapter(TraceAdapter):
                         gem_hits += 2
                 if "usageMetadata" in rec or "systemInstruction" in rec:
                     gem_hits += 2
-                if isinstance(rec.get("contents"), list):
+                if isinstance(rec.get("contents"), list) or isinstance(rec.get("candidates"), list):
                     gem_hits += 2
             if gem_hits > 0:
                 score = max(score, min(0.95, 0.56 + gem_hits * 0.09))
@@ -61,23 +76,45 @@ class GeminiTraceAdapter(TraceAdapter):
         return score
 
     @staticmethod
-    def _ingest_usage(meta: Any, telemetry: dict[str, Any]) -> None:
+    def _ingest_usage(
+        meta: Any,
+        telemetry: dict[str, Any],
+        *,
+        turn_index: int = 0,
+        timestamp: Optional[str] = None,
+    ) -> None:
         if not isinstance(meta, dict):
             return
-        prompt_tok = int(meta.get("promptTokenCount") or 0)
-        cached_tok = int(meta.get("cachedContentTokenCount") or 0)
-        cand_tok = int(meta.get("candidatesTokenCount") or 0)
-        thoughts_tok = int(meta.get("thoughtsTokenCount") or 0)
-        if prompt_tok <= 0 and cand_tok <= 0:
+        prompt_tok = max(0, safe_int(meta.get("promptTokenCount")))
+        cached_tok = max(0, safe_int(meta.get("cachedContentTokenCount")))
+        cand_tok = max(0, safe_int(meta.get("candidatesTokenCount")))
+        thoughts_tok = max(0, safe_int(meta.get("thoughtsTokenCount")))
+        if prompt_tok <= 0 and cand_tok <= 0 and thoughts_tok <= 0:
             return
         telemetry["has_ground_truth"] = True
-        telemetry["api_calls"] = telemetry.get("api_calls", 0) + 1
+        call_idx = telemetry.get("api_calls", 0) + 1
+        telemetry["api_calls"] = call_idx
         telemetry["input_tokens"] = telemetry.get("input_tokens", 0) + prompt_tok
         telemetry["cached_input_tokens"] = telemetry.get("cached_input_tokens", 0) + cached_tok
         telemetry["output_tokens"] = telemetry.get("output_tokens", 0) + cand_tok
         telemetry["reasoning_output_tokens"] = telemetry.get("reasoning_output_tokens", 0) + thoughts_tok
         telemetry["last_input_tokens"] = prompt_tok
         telemetry["last_cached_input_tokens"] = cached_tok
+        if telemetry["input_tokens"] > 0:
+            telemetry["observed_cache_hit_rate"] = round(
+                min(1.0, max(0.0, telemetry["cached_input_tokens"] / telemetry["input_tokens"])),
+                4,
+            )
+        append_call_usage_sample(
+            telemetry,
+            call_index=call_idx,
+            turn_index=turn_index,
+            timestamp=timestamp,
+            input_tokens=prompt_tok,
+            cached_input_tokens=cached_tok,
+            output_tokens=cand_tok,
+            reasoning_output_tokens=thoughts_tok,
+        )
 
     def _consume_content_entry(
         self,
@@ -86,9 +123,11 @@ class GeminiTraceAdapter(TraceAdapter):
         call_seq: list[int],
         pending_ids_by_name: dict[str, list[str]],
         blocks: list[ContextBlock],
+        *,
+        default_role: str = "user",
     ) -> int:
-        raw_role = str(entry.get("role") or "user").lower()
-        role = "assistant" if raw_role == "model" else ("system" if raw_role == "system" else "user")
+        raw_role = str(entry.get("role") or default_role).lower()
+        role = "assistant" if raw_role in {"model", "assistant"} else ("system" if raw_role == "system" else "user")
         start = len(blocks)
         parts = entry.get("parts")
         if not isinstance(parts, list):
@@ -102,7 +141,8 @@ class GeminiTraceAdapter(TraceAdapter):
                     blocks[-1].starts_assistant_message = True
             return turn_index
 
-        has_pure_fn_resp = all(isinstance(p, dict) and "functionResponse" in p for p in parts if isinstance(p, dict))
+        dict_parts = [p for p in parts if isinstance(p, dict)]
+        has_pure_fn_resp = bool(dict_parts) and all("functionResponse" in p for p in dict_parts)
         if role == "user" and not has_pure_fn_resp:
             turn_index += 1
 
@@ -110,19 +150,29 @@ class GeminiTraceAdapter(TraceAdapter):
         for part in parts:
             if not isinstance(part, dict):
                 continue
-            if part.get("thought") is True and isinstance(part.get("text"), str) and part["text"].strip():
-                blocks.append(
-                    build_block(
-                        role="assistant",
-                        block_type="thinking",
-                        content=part["text"].strip(),
-                        turn_index=turn_index,
-                        timestamp=ts,
-                        metadata={"_raw_payload_for_tokens": part},
+            thought_sig = part.get("thoughtSignature") or part.get("thought_signature")
+
+            if part.get("thought") is True:
+                thought_text = str(part.get("text") or "").strip()
+                if thought_text or (isinstance(thought_sig, str) and thought_sig):
+                    meta: dict[str, Any] = {"_raw_payload_for_tokens": part}
+                    if isinstance(thought_sig, str) and thought_sig:
+                        meta["thoughtSignature"] = thought_sig
+                    blocks.append(
+                        build_block(
+                            role="assistant",
+                            block_type="thinking",
+                            content=thought_text or "[thought]",
+                            turn_index=turn_index,
+                            timestamp=ts,
+                            metadata=meta,
+                        )
                     )
-                )
             elif "text" in part and isinstance(part["text"], str) and part["text"].strip():
                 btype = "system" if role == "system" else ("assistant" if role == "assistant" else "user")
+                meta = {}
+                if isinstance(thought_sig, str) and thought_sig:
+                    meta["thoughtSignature"] = thought_sig
                 blocks.append(
                     build_block(
                         role=role,
@@ -130,6 +180,7 @@ class GeminiTraceAdapter(TraceAdapter):
                         content=part["text"].strip(),
                         turn_index=turn_index,
                         timestamp=ts,
+                        metadata=meta,
                     )
                 )
             elif isinstance(part.get("functionCall"), dict):
@@ -141,6 +192,9 @@ class GeminiTraceAdapter(TraceAdapter):
                 args = parse_json_args(fc.get("args"))
                 intent, target, args_key = classify_tool_call(tname, args)
                 rendered = f"{tname}({json.dumps(args, ensure_ascii=False, sort_keys=True)})"
+                meta = {"tool_input": args}
+                if isinstance(thought_sig, str) and thought_sig:
+                    meta["thoughtSignature"] = thought_sig
                 blocks.append(
                     build_block(
                         role="assistant",
@@ -153,14 +207,24 @@ class GeminiTraceAdapter(TraceAdapter):
                         tool_args_key=args_key,
                         tool_intent=intent,
                         timestamp=ts,
-                        metadata={"tool_input": args},
+                        metadata=meta,
                     )
                 )
             elif isinstance(part.get("functionResponse"), dict):
                 fr = part["functionResponse"]
                 tname = str(fr.get("name") or "unknown_tool")
                 cid = str(fr.get("id") or "")
-                if not cid and pending_ids_by_name.get(tname):
+                if cid:
+                    # Pop matched explicit ID from pending queue so later orphan responses never steal it
+                    queue = pending_ids_by_name.get(tname)
+                    if queue and cid in queue:
+                        queue.remove(cid)
+                    else:
+                        for other_q in pending_ids_by_name.values():
+                            if cid in other_q:
+                                other_q.remove(cid)
+                                break
+                elif pending_ids_by_name.get(tname):
                     cid = pending_ids_by_name[tname].pop(0)
                 resp_obj = fr.get("response")
                 body = flatten_content_text(resp_obj).strip()
@@ -193,6 +257,46 @@ class GeminiTraceAdapter(TraceAdapter):
             blocks[start].starts_assistant_message = True
         return turn_index
 
+    def _consume_candidates(
+        self,
+        candidates: Any,
+        turn_index: int,
+        call_seq: list[int],
+        pending_ids: dict[str, list[str]],
+        blocks: list[ContextBlock],
+    ) -> int:
+        if not isinstance(candidates, list):
+            return turn_index
+        for cand in candidates:
+            if not isinstance(cand, dict):
+                continue
+            content = cand.get("content")
+            if isinstance(content, dict):
+                turn_index = self._consume_content_entry(
+                    content,
+                    turn_index,
+                    call_seq,
+                    pending_ids,
+                    blocks,
+                    default_role="model",
+                )
+        return turn_index
+
+    @staticmethod
+    def _ingest_tools(tools: Any, telemetry: dict[str, Any], *, model_name: Optional[str] = None) -> None:
+        if not isinstance(tools, list) or not tools:
+            return
+        count = 0
+        for t in tools:
+            if isinstance(t, dict) and isinstance(t.get("functionDeclarations"), list):
+                count += len(t["functionDeclarations"])
+            else:
+                count += 1
+        if count > 0:
+            tok = estimate_tokens(tools, model=model_name)
+            telemetry["embedded_tool_schema_tokens"] = telemetry.get("embedded_tool_schema_tokens", 0) + tok
+            telemetry["embedded_tool_count"] = telemetry.get("embedded_tool_count", 0) + count
+
     def parse(
         self,
         data: Any,
@@ -219,32 +323,47 @@ class GeminiTraceAdapter(TraceAdapter):
                 blocks.append(build_block(role="system", block_type="system", content=txt, turn_index=0))
 
         if isinstance(data, dict):
-            if data.get("model"):
-                detected_model = str(data["model"])
+            if data.get("model") or data.get("modelVersion"):
+                detected_model = str(data.get("model") or data.get("modelVersion"))
             if data.get("session_id"):
                 session_id = str(data["session_id"])
+            self._ingest_tools(data.get("tools"), telemetry, model_name=model_override or detected_model)
             _ingest_sys_instruction(data.get("systemInstruction") or data.get("system_instruction"))
-            self._ingest_usage(data.get("usageMetadata"), telemetry)
             for item in data.get("contents") or []:
                 if isinstance(item, dict):
                     turn_index = self._consume_content_entry(item, turn_index, call_seq, pending_ids, blocks)
+            turn_index = self._consume_candidates(data.get("candidates"), turn_index, call_seq, pending_ids, blocks)
+            self._ingest_usage(
+                data.get("usageMetadata"),
+                telemetry,
+                turn_index=turn_index,
+                timestamp=data.get("timestamp"),
+            )
         else:
             for rec in lines:
                 if not isinstance(rec, dict):
                     continue
-                if rec.get("model"):
-                    detected_model = str(rec["model"])
+                if rec.get("model") or rec.get("modelVersion"):
+                    detected_model = str(rec.get("model") or rec.get("modelVersion"))
                 if rec.get("session_id"):
                     session_id = str(rec["session_id"])
+                self._ingest_tools(rec.get("tools"), telemetry, model_name=model_override or detected_model)
                 if rec.get("systemInstruction") or rec.get("system_instruction"):
                     _ingest_sys_instruction(rec.get("systemInstruction") or rec.get("system_instruction"))
-                self._ingest_usage(rec.get("usageMetadata"), telemetry)
                 if isinstance(rec.get("contents"), list):
                     for item in rec["contents"]:
                         if isinstance(item, dict):
                             turn_index = self._consume_content_entry(item, turn_index, call_seq, pending_ids, blocks)
                 elif isinstance(rec.get("parts"), list):
                     turn_index = self._consume_content_entry(rec, turn_index, call_seq, pending_ids, blocks)
+                if isinstance(rec.get("candidates"), list):
+                    turn_index = self._consume_candidates(rec.get("candidates"), turn_index, call_seq, pending_ids, blocks)
+                self._ingest_usage(
+                    rec.get("usageMetadata"),
+                    telemetry,
+                    turn_index=turn_index,
+                    timestamp=rec.get("timestamp"),
+                )
 
         model_name = model_override or detected_model
         return ParsedTrace(

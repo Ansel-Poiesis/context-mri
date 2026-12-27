@@ -1,10 +1,11 @@
-"""Typer CLI entrypoint for ContextMRI v3.0 (`scan`, `surgery`, `replay`, `diff`, `discover`, `watch`, `serve`, `audit-mcp`, `mcp-proxy`, `demo`, `mcp`)."""
+"""Typer CLI entrypoint for ContextMRI v4.0 (`scan`, `surgery`, `replay`, `diff`, `discover`, `watch`, `serve`, `audit-mcp`, `mcp-proxy`, `demo`, `mcp`)."""
 
 from __future__ import annotations
 
+import inspect
 import json
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 import typer
 from rich.console import Console
@@ -12,7 +13,7 @@ from rich.panel import Panel
 from rich.table import Table
 
 from .analyzer import analyze_trace
-from .diff import diff_mcp_audits, diff_traces, format_diff_markdown
+from .diff import diff_mcp_audits, diff_traces, format_diff_markdown, write_diff_html_report
 from .discover import discover_local_sessions
 from .io_utils import atomic_write_text
 from .mcp_auditor import (
@@ -29,17 +30,26 @@ from .mcp_auditor import (
 from .mcp_proxy import DownstreamServerSpec, load_proxy_specs_from_config, serve_proxy_stdio
 from .mcp_reporter import write_mcp_html_report
 from .mcp_server import serve_stdio
-from .redactor import redact_messages, redact_report, redact_text
+from .redactor import redact_report, redact_surgery_result, redact_text
 from .replay import run_ab_replay
 from .reporter import export_report_json, render_terminal_report, write_html_report
 from .sarif import mcp_audit_to_sarif, report_to_sarif, write_sarif
 from .server import run_cockpit_server
-from .surgeon import ALL_SURGERY_ACTIONS, apply_surgery, export_messages_json
+from .surgeon import (
+    ALL_SURGERY_ACTIONS,
+    apply_surgery,
+    blocks_to_gemini_payload,
+    export_messages_json,
+    load_invariants_terms,
+)
 from .watcher import run_watch_loop
+
+_VALID_TTL_TIERS = ("auto", "5m", "1h", "implicit", "explicit")
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
 app = typer.Typer(
     name="context-mri",
-    help="ContextMRI v3.1: Agent Context MRI, KV Cache Economics, Runtime Guard, Deferred MCP Proxy, Diff, SARIF & Local Cockpit.",
+    help="ContextMRI v4.0: Agent Context MRI, KV Cache Economics, DriftRadar Invariants, Runtime Guard, Hardened MCP Proxy, Visual Diff, SARIF 2.1.0 & Local Cockpit.",
     add_completion=False,
     no_args_is_help=True,
 )
@@ -65,31 +75,79 @@ def _parse_actions(actions_csv: Optional[str]) -> list[str]:
     return parsed
 
 
+def _parse_ttl_tier(ttl_tier: str) -> str:
+    norm = (ttl_tier or "auto").strip().lower()
+    if norm not in _VALID_TTL_TIERS:
+        raise typer.BadParameter(f"Unknown --ttl-tier '{ttl_tier}'. Valid options: {', '.join(_VALID_TTL_TIERS)}")
+    return norm
+
+
+def _call_with_supported_kwargs(fn: Any, *args: Any, **kwargs: Any) -> Any:
+    """Invoke `fn`, forwarding optional v4 kwargs only when accepted by its signature."""
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return fn(*args, **kwargs)
+    has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+    if has_var_kw:
+        return fn(*args, **kwargs)
+    filtered = {k: v for k, v in kwargs.items() if k in sig.parameters}
+    return fn(*args, **filtered)
+
+
 @app.command("scan")
 def cmd_scan(
     trace_path: Path = typer.Argument(..., exists=True, readable=True, help="Path to agent JSON/JSONL trace file."),
     fmt: str = typer.Option("auto", "--format", "-f", help="Trace format: auto|openai|anthropic|claude|codex|gemini|langgraph|otel|langfuse."),
     model: Optional[str] = typer.Option(None, "--model", "-m", help="Override pricing/context-limit model name."),
     projected_turns: Optional[int] = typer.Option(None, "--turns", min=0, help="Future turns for projected session cost savings in HTML report."),
+    invariants: Optional[Path] = typer.Option(None, "--invariants", exists=True, readable=True, help="Optional DriftRadar invariants.v1.json for zero-drop constraint protection."),
+    ttl_tier: str = typer.Option("auto", "--ttl-tier", help="Prompt cache TTL tier: auto|5m|1h|implicit|explicit."),
+    strict_cache_physics: bool = typer.Option(False, "--strict-cache-physics", help="Enforce strict provider KV cache quantization physics."),
     redact: bool = typer.Option(False, "--redact", help="Scrub API keys, emails, phones, and local user paths before export."),
     fail_below: Optional[int] = typer.Option(None, "--fail-below", help="CI gate: exit with code 2 if health_score < threshold."),
     html_out: Optional[Path] = typer.Option(None, "--html", help="Write interactive single-file HTML MRI simulator."),
     json_out: Optional[Path] = typer.Option(None, "--json", help="Write machine-readable JSON scan report."),
     sarif_out: Optional[Path] = typer.Option(None, "--sarif", help="Write SARIF 2.1.0 JSON for GitHub Code Scanning."),
 ) -> None:
-    """Run a full ContextMRI pathology scan on an agent session trace."""
+    """Run a full ContextMRI v4.0 pathology scan on an agent session trace."""
     console = Console()
+    parsed_ttl = _parse_ttl_tier(ttl_tier)
     report = analyze_trace(trace_path, format_hint=fmt, model_override=model)
     if redact:
         report, scrubbed = redact_report(report)
         console.print(f"[dim]PII/secret redaction applied ({scrubbed} replacements).[/dim]")
-    render_terminal_report(report, console=console)
+
+    preview_surgery = None
+    if invariants is not None:
+        inv_terms = load_invariants_terms(invariants)
+        console.print(f"[dim]Loaded {len(inv_terms)} DriftRadar invariant term(s) from {invariants.name}.[/dim]")
+    if invariants is not None or parsed_ttl != "auto" or strict_cache_physics:
+        preview_surgery = apply_surgery(
+            report,
+            list(ALL_SURGERY_ACTIONS),
+            projected_turns=projected_turns,
+            ttl_tier=parsed_ttl,  # type: ignore[arg-type]
+            enforce_provider_quantization=strict_cache_physics,
+            invariants_path=invariants,
+        )
+        if redact:
+            preview_surgery, _ = redact_surgery_result(preview_surgery)
+
+    render_terminal_report(report, surgery=preview_surgery, console=console)
 
     if html_out is not None:
-        written = write_html_report(report, html_out, projected_turns=projected_turns)
+        written = write_html_report(
+            report,
+            html_out,
+            projected_turns=projected_turns,
+            ttl_tier=parsed_ttl,  # type: ignore[arg-type]
+            enforce_provider_quantization=strict_cache_physics,
+            invariants_path=invariants,
+        )
         console.print(f"[cyan]Interactive HTML MRI written:[/] {written}")
     if json_out is not None:
-        written = export_report_json(report, json_out)
+        written = export_report_json(report, json_out, surgery=preview_surgery)
         console.print(f"[cyan]JSON scan report written:[/] {written}")
     if sarif_out is not None:
         written = write_sarif(report_to_sarif(report), sarif_out)
@@ -113,7 +171,10 @@ def cmd_surgery(
     model: Optional[str] = typer.Option(None, "--model", "-m", help="Override pricing model name."),
     projected_turns: Optional[int] = typer.Option(None, "--turns", min=0, help="Future turns for projected session cost savings."),
     cache_safe: bool = typer.Option(False, "--cache-safe", help="Preserve block #0 static prefix (recency-only constraint anchor, zero prefix bust)."),
-    export_format: str = typer.Option("openai", "--export-format", help="Export protocol: openai | anthropic | responses."),
+    invariants: Optional[Path] = typer.Option(None, "--invariants", exists=True, readable=True, help="Optional DriftRadar invariants.v1.json for zero-drop constraint protection."),
+    ttl_tier: str = typer.Option("auto", "--ttl-tier", help="Prompt cache TTL tier: auto|5m|1h|implicit|explicit."),
+    strict_cache_physics: bool = typer.Option(False, "--strict-cache-physics", help="Enforce strict provider KV cache quantization physics."),
+    export_format: str = typer.Option("openai", "--export-format", help="Export protocol: openai | anthropic | responses | gemini."),
     redact: bool = typer.Option(False, "--redact", help="Scrub secrets and PII before exporting reports/messages."),
     messages_out: Optional[Path] = typer.Option(None, "--out", "-o", help="Export sanitized replay-ready messages JSON."),
     html_out: Optional[Path] = typer.Option(None, "--html", help="Write interactive single-file HTML surgery simulator."),
@@ -122,24 +183,51 @@ def cmd_surgery(
     """Simulate context surgery, compute KV cache break-even ROI, and export protocol-valid messages."""
     console = Console()
     exp_fmt = export_format.strip().lower()
-    if exp_fmt not in {"openai", "anthropic", "responses"}:
-        raise typer.BadParameter("export-format must be one of: openai, anthropic, responses")
+    if exp_fmt not in {"openai", "anthropic", "responses", "gemini"}:
+        raise typer.BadParameter("export-format must be one of: openai, anthropic, responses, gemini")
+    parsed_ttl = _parse_ttl_tier(ttl_tier)
     selected = _parse_actions(actions)
     report = analyze_trace(trace_path, format_hint=fmt, model_override=model)
     if redact:
         report, _ = redact_report(report)
     cmode = "cache_safe" if cache_safe else "standard"
-    result = apply_surgery(report, selected, projected_turns=projected_turns, cache_mode=cmode)  # type: ignore[arg-type]
+    result = apply_surgery(
+        report,
+        selected,
+        projected_turns=projected_turns,
+        cache_mode=cmode,  # type: ignore[arg-type]
+        ttl_tier=parsed_ttl,  # type: ignore[arg-type]
+        enforce_provider_quantization=strict_cache_physics,
+        invariants_path=invariants,
+    )
     if redact:
-        scrubbed_msgs, _ = redact_messages(result.cleaned_messages)
-        result = result.model_copy(update={"cleaned_messages": scrubbed_msgs})
+        result, _ = redact_surgery_result(result)
     render_terminal_report(report, surgery=result, console=console)
 
     if messages_out is not None:
-        written = export_messages_json(result, messages_out, export_format=exp_fmt)  # type: ignore[arg-type]
+        if exp_fmt == "gemini":
+            gem_payload = blocks_to_gemini_payload(result.cleaned_blocks, model_name=result.model_name)
+            envelope = {
+                "schema": "context-mri/sanitized-messages/v4-gemini",
+                "model": result.model_name,
+                "applied_surgeries": result.applied_actions,
+                **gem_payload,
+            }
+            written = atomic_write_text(messages_out, json.dumps(envelope, ensure_ascii=False, indent=2) + "\n")
+        else:
+            written = export_messages_json(result, messages_out, export_format=exp_fmt)  # type: ignore[arg-type]
         console.print(f"[green]Sanitized {exp_fmt} payload written:[/] {written}")
     if html_out is not None:
-        written = write_html_report(report, html_out, default_actions=selected, default_cache_mode=cmode, projected_turns=projected_turns)  # type: ignore[arg-type]
+        written = write_html_report(
+            report,
+            html_out,
+            default_actions=selected,
+            default_cache_mode=cmode,  # type: ignore[arg-type]
+            projected_turns=projected_turns,
+            ttl_tier=parsed_ttl,  # type: ignore[arg-type]
+            enforce_provider_quantization=strict_cache_physics,
+            invariants_path=invariants,
+        )
         console.print(f"[cyan]Interactive HTML simulator written:[/] {written}")
     if json_out is not None:
         written = export_report_json(report, json_out, surgery=result)
@@ -151,18 +239,39 @@ def cmd_replay(
     trace_path: Path = typer.Argument(..., exists=True, readable=True, help="Path to agent JSON/JSONL trace file."),
     actions: str = typer.Option("all", "--actions", "-a", help="Surgery actions to verify against baseline."),
     cache_safe: bool = typer.Option(False, "--cache-safe", help="Verify Cache-Safe prefix-preserving surgery."),
+    invariants: Optional[Path] = typer.Option(None, "--invariants", exists=True, readable=True, help="Optional DriftRadar invariants.v1.json for zero-drop constraint protection."),
+    ttl_tier: str = typer.Option("auto", "--ttl-tier", help="Prompt cache TTL tier: auto|5m|1h|implicit|explicit."),
+    strict_cache_physics: bool = typer.Option(False, "--strict-cache-physics", help="Enforce strict provider KV cache quantization physics."),
     live_model: Optional[str] = typer.Option(None, "--live-model", help="Optional live OpenAI-compatible model for A/B prompt replay."),
     probe: Optional[str] = typer.Option(None, "--probe", help="Optional follow-up probe question for live A/B replay."),
     json_out: Optional[Path] = typer.Option(None, "--json", help="Optional output path for A/B replay JSON."),
 ) -> None:
     """Run Pre- vs Post-Surgery protocol invariant, KV cache ROI, and optional live LLM A/B verification."""
     console = Console()
+    parsed_ttl = _parse_ttl_tier(ttl_tier)
     selected = _parse_actions(actions)
     report = analyze_trace(trace_path)
     cmode = "cache_safe" if cache_safe else "standard"
-    ab = run_ab_replay(report, actions=selected, cache_mode=cmode, live_model=live_model, probe_question=probe)  # type: ignore[arg-type]
+    precomputed = None
+    if invariants is not None or parsed_ttl != "auto" or strict_cache_physics:
+        precomputed = apply_surgery(
+            report,
+            selected,
+            cache_mode=cmode,  # type: ignore[arg-type]
+            ttl_tier=parsed_ttl,  # type: ignore[arg-type]
+            enforce_provider_quantization=strict_cache_physics,
+            invariants_path=invariants,
+        )
+    ab = run_ab_replay(
+        report,
+        actions=selected,
+        surgery=precomputed,
+        cache_mode=cmode,  # type: ignore[arg-type]
+        live_model=live_model,
+        probe_question=probe,
+    )
 
-    tbl = Table(title=f"ContextMRI A/B Replay ({ab.verdict} | {ab.mode} | cache={ab.cache_verdict})", show_header=True)
+    tbl = Table(title=f"ContextMRI v4.0 A/B Replay ({ab.verdict} | {ab.mode} | cache={ab.cache_verdict})", show_header=True)
     tbl.add_column("Metric")
     tbl.add_column("Before Surgery", justify="right")
     tbl.add_column("After Surgery", justify="right")
@@ -281,7 +390,7 @@ def cmd_audit_mcp(
                 f"Eager Tax: [bold red]{result.total_schema_tokens:,} tok/turn[/bold red] ({result.window_share_pct:.1f}% window)  |  "
                 f"20-Turn: {result.compounded_20turn_tokens:,} tok (cached ${result.compounded_20turn_cached_cost_usd:.3f} / uncached ${result.compounded_20turn_cost_usd:.3f})"
                 f"{def_line}  |  Health: [bold]{result.overall_health_score}/100[/bold]",
-                title="ContextMRI MCP Fleet Audit",
+                title="ContextMRI v4.0 MCP Fleet Audit",
                 border_style="cyan",
             )
         )
@@ -305,7 +414,6 @@ def cmd_audit_mcp(
         if result.cross_server_collisions:
             console.print(f"[yellow]Cross-server semantic collisions detected: {len(result.cross_server_collisions)}[/yellow]")
     else:
-        plan = result.deferred_plan
         console.print(
             Panel(
                 f"Server: [bold]{result.server_name}[/bold] (v{result.server_version})  |  "
@@ -313,7 +421,7 @@ def cmd_audit_mcp(
                 f"Schema Tax: [bold cyan]{result.total_schema_tokens:,} tokens/turn[/bold cyan] ({result.window_share_pct:.1f}% window)  |  "
                 f"20-Turn: {result.compounded_20turn_tokens:,} tok (cached ${result.compounded_20turn_cached_cost_usd:.4f})  |  "
                 f"Health: [bold green]{result.health_score}/100[/bold green]",
-                title="ContextMRI MCP Schema Audit",
+                title="ContextMRI v4.0 MCP Schema Audit",
                 border_style="cyan",
             )
         )
@@ -391,7 +499,7 @@ def cmd_demo(
     atomic_write_text(ab_path, json.dumps(ab.model_dump(mode="json"), ensure_ascii=False, indent=2) + "\n")
 
     console.print("")
-    console.print(f"[bold green]Demo artifacts generated in:[/] {out_dir.resolve()}")
+    console.print(f"[bold green]ContextMRI v4.0 demo artifacts generated in:[/] {out_dir.resolve()}")
     console.print(f"  HTML MRI Simulator  : {html_path}")
     console.print(f"  JSON Scan Report    : {json_path}")
     console.print(f"  OpenAI Messages     : {msg_path}")
@@ -406,6 +514,7 @@ def cmd_watch(
     interval: float = typer.Option(2.0, "--interval", "-i", help="Polling interval in seconds."),
     once: bool = typer.Option(False, "--once", help="Print a single live diagnostic snapshot and exit."),
     json_stream: bool = typer.Option(False, "--json", help="Emit newline-delimited JSON snapshots instead of Rich TUI."),
+    redact: bool = typer.Option(False, "--redact", help="Scrub secrets, PII, and local host paths from watch snapshots."),
     model: Optional[str] = typer.Option(None, "--model", "-m", help="Override pricing model name."),
 ) -> None:
     """Zero-proxy live watcher for active Codex CLI / Claude Code / OpenAI sessions."""
@@ -419,6 +528,7 @@ def cmd_watch(
             once=once,
             json_stream=json_stream,
             model_override=model,
+            redact=redact,
         )
     except FileNotFoundError as exc:
         raise typer.BadParameter(str(exc)) from exc
@@ -431,9 +541,11 @@ def cmd_mcp_proxy(
     eager_tools: Optional[str] = typer.Option(None, "--eager-tools", help="Comma-separated downstream tool names to keep directly exposed alongside the 2 meta-tools."),
     max_output_tokens: int = typer.Option(2500, "--max-output-tokens", help="Head+salient+tail token cap on oversized downstream tool outputs."),
     model: str = typer.Option("claude-sonnet-4-5", "--model", "-m", help="Tokenizer/pricing model hint."),
+    no_redact: bool = typer.Option(False, "--no-redact", help="Disable default secret/PII redaction on downstream tool outputs."),
+    no_pin_schemas: bool = typer.Option(False, "--no-pin-schemas", help="Disable default tool schema rug-pull SHA-256 pinning."),
     command: Optional[list[str]] = typer.Argument(None, help="Downstream stdio MCP server command (placed after --)."),
 ) -> None:
-    """Wrap 1..N bloated stdio MCP servers behind 2 compact deferred-loading meta-tools (~280 tok/turn) + output capping."""
+    """Wrap 1..N bloated stdio MCP servers behind 2 compact deferred-loading meta-tools (~280 tok/turn) + output capping + rug-pull pinning."""
     specs: list[DownstreamServerSpec] = []
     if config is not None:
         specs.extend(load_proxy_specs_from_config(config))
@@ -449,6 +561,8 @@ def cmd_mcp_proxy(
         eager_tools=eager_list,
         max_output_tokens=max_output_tokens,
         model_name=model,
+        redact=not no_redact,
+        pin_schemas=not no_pin_schemas,
     )
 
 
@@ -458,9 +572,11 @@ def cmd_diff(
     candidate: Path = typer.Argument(..., exists=True, readable=True, help="Candidate trace file or MCP tools JSON."),
     mcp: bool = typer.Option(False, "--mcp", help="Diff two MCP tools/list JSON snapshots instead of agent traces."),
     model: Optional[str] = typer.Option(None, "--model", "-m", help="Override pricing model name."),
+    redact: bool = typer.Option(False, "--redact", help="Scrub secrets, PII, and local host paths from diff outputs."),
     fail_on_regression: bool = typer.Option(False, "--fail-on-regression", help="CI gate: exit with code 2 on detected regression."),
     json_out: Optional[Path] = typer.Option(None, "--json", help="Write structured diff JSON."),
-    markdown_out: Optional[Path] = typer.Option(None, "--markdown", help="Write Markdown PR comment summary."),
+    markdown_out: Optional[Path] = typer.Option(None, "--markdown", help="Write safe Markdown PR comment summary."),
+    html_out: Optional[Path] = typer.Option(None, "--html", help="Write offline single-file Visual Diff HTML report."),
 ) -> None:
     """Compare two agent traces or two MCP tool catalogs to catch context/schema regressions in CI."""
     console = Console()
@@ -472,14 +588,14 @@ def cmd_diff(
         tools_c = raw_c if isinstance(raw_c, list) else (raw_c.get("tools") or [])
         rep_b = audit_mcp_tool_definitions(tools_b, server_name=baseline.stem, model_name=m_name)
         rep_c = audit_mcp_tool_definitions(tools_c, server_name=candidate.stem, model_name=m_name)
-        result = diff_mcp_audits(rep_b, rep_c)
+        result = diff_mcp_audits(rep_b, rep_c, redact=redact)
     else:
         rep_b = analyze_trace(baseline, model_override=model)
         rep_c = analyze_trace(candidate, model_override=model)
-        result = diff_traces(rep_b, rep_c)
+        result = diff_traces(rep_b, rep_c, redact=redact)
 
     style = "bold red" if result.verdict == "REGRESSION" else ("bold green" if result.verdict == "IMPROVED" else "cyan")
-    console.print(Panel(f"[{style}]{result.summary}[/{style}]", title="ContextMRI Regression Diff", border_style="cyan"))
+    console.print(Panel(f"[{style}]{result.summary}[/{style}]", title="ContextMRI v4.0 Regression Diff", border_style="cyan"))
     if result.regression_reasons:
         for reason in result.regression_reasons:
             console.print(f"  [red]- {reason}[/red]")
@@ -488,8 +604,11 @@ def cmd_diff(
         atomic_write_text(json_out, json.dumps(result.model_dump(mode="json"), ensure_ascii=False, indent=2) + "\n")
         console.print(f"[cyan]Diff JSON written:[/] {json_out}")
     if markdown_out is not None:
-        atomic_write_text(markdown_out, format_diff_markdown(result))
+        atomic_write_text(markdown_out, format_diff_markdown(result, redact=redact))
         console.print(f"[cyan]Diff Markdown written:[/] {markdown_out}")
+    if html_out is not None:
+        written_html = write_diff_html_report(result, html_out, redact=True)
+        console.print(f"[cyan]Visual Diff HTML written:[/] {written_html}")
 
     if fail_on_regression and result.verdict == "REGRESSION":
         raise typer.Exit(code=result.exit_code)
@@ -502,15 +621,40 @@ def cmd_serve(
     extra_dir: Optional[list[Path]] = typer.Option(None, "--dir", help="Additional trace directory to browse."),
     model: str = typer.Option("claude-sonnet-4-5", "--model", "-m", help="Default pricing model."),
     redact: bool = typer.Option(False, "--redact", help="Automatically redact secrets/PII in rendered cockpit views."),
+    control_token: Optional[str] = typer.Option(
+        None,
+        "--control-token",
+        envvar="CONTEXT_MRI_CONTROL_TOKEN",
+        help="Control token required when binding non-loopback hosts (env: CONTEXT_MRI_CONTROL_TOKEN).",
+    ),
+    allow_insecure_remote: bool = typer.Option(
+        False,
+        "--allow-insecure-remote",
+        help="Explicitly allow unauthenticated non-loopback binding (unsafe on untrusted networks).",
+    ),
     no_browser: bool = typer.Option(False, "--no-browser", help="Do not auto-open the system web browser."),
 ) -> None:
-    """Launch the zero-dependency local ContextMRI Web Cockpit (Sessions, MCP Fleet, Upload Inspector)."""
-    run_cockpit_server(
+    """Launch the zero-dependency local ContextMRI v4.0 Web Cockpit (Sessions, MCP Fleet, Diff, Upload Inspector)."""
+    effective_token = (control_token or "").strip() or None
+    norm_host = (host or "").strip().lower()
+    if norm_host not in _LOOPBACK_HOSTS and not effective_token and not allow_insecure_remote:
+        err_console = Console(stderr=True)
+        err_console.print(
+            "[bold red]Security Error:[/] Refusing to bind non-loopback host "
+            f"'{host}' without authentication. Pass a non-empty --control-token "
+            "(or set CONTEXT_MRI_CONTROL_TOKEN), or explicitly opt in with --allow-insecure-remote."
+        )
+        raise typer.Exit(code=2)
+
+    _call_with_supported_kwargs(
+        run_cockpit_server,
         host=host,
         port=port,
         extra_dirs=extra_dir,
         model_name=model,
         redact=redact,
+        control_token=effective_token,
+        allow_insecure_remote=allow_insecure_remote,
         open_browser=not no_browser,
     )
 

@@ -1,17 +1,19 @@
-"""Deterministic Context Surgery Engine v2.0.
+"""Deterministic Context Surgery Engine 4.0.
 
-Implements 4 composable, lossless/low-loss context surgeries with:
-- KV Prompt Cache Economics (bust penalty, break-even turns, and `--cache-safe` prefix-preserving mode)
+Implements 4 composable, lossless / bounded-lossy context surgeries with:
+- KV Prompt Cache Economics 4.0 (2026 multi-provider physics, break-even horizon, `--cache-safe`)
 - Automatic dangling `tool_call` closure for interrupted real Coding Agent traces
-- Multi-protocol replay-valid export (`openai` Chat Completions, `anthropic` Messages, `responses` API)
+- Thinking/Multimodal/Developer-safe multi-protocol export (`openai`, `anthropic`, `responses`, `gemini`)
+- Zero-drop Invariant & CiteFlow coordinate protection (compatible with DriftRadar v3.0 `invariants.v1.json`)
 """
 
 from __future__ import annotations
 
+import copy
 import json
 import re
 from pathlib import Path
-from typing import Any, Iterable, Literal, Optional
+from typing import Any, Iterable, Literal, Optional, Sequence, Union
 
 from .adapters.base import finalize_blocks
 from .analyzer import _pair_tool_results, analyze_blocks
@@ -19,11 +21,14 @@ from .cache_economics import compute_cache_economics
 from .io_utils import atomic_write_text
 from .models import (
     CacheModeLiteral,
+    CacheTTLTierLiteral,
+    CompactionTierLiteral,
     ContextBlock,
     MRIScanReport,
     SurgeryActionLiteral,
     SurgeryResult,
 )
+from .redactor import validate_safe_regex
 from .tokenizer import estimate_cost_usd, estimate_tokens
 
 ALL_SURGERY_ACTIONS: tuple[SurgeryActionLiteral, ...] = (
@@ -41,6 +46,129 @@ _SALIENT_LINE_RE = re.compile(
     re.IGNORECASE,
 )
 
+# CiteFlow canonical coordinates: e.g. REFUND_POL#p2:T1:R3C2, doc_v2#p14:P3, INV-2026#p1
+CITEFLOW_COORD_RE = re.compile(r"\b[A-Za-z][A-Za-z0-9_-]{1,40}#p\d+(?::T\d+:R\d+C\d+|:P\d+)?\b")
+
+# Markdown table rows containing numeric / currency values (excludes pure separator rows)
+_MD_NUMERIC_TABLE_ROW_RE = re.compile(
+    r"^\s*\|[^|\n]*\|[^|\n]*(?:[$€£¥￥]\s*\d|\b\d[\d,]*(?:\.\d+)?\s*(?:%|USD|CNY|EUR|GBP|JPY|元|万元|ms|s|MB|GB|KB|tokens?)\b|\b\d+(?:,\d{3})*(?:\.\d+)?\b)[^|\n]*\|",
+    re.IGNORECASE,
+)
+_MD_SEPARATOR_ROW_RE = re.compile(r"^\s*\|[\s:-]+(?:\|[\s:-]+)*\|\s*$")
+
+_PINNED_CONSTRAINT_LINE_RE = re.compile(
+    r"(严禁|禁止|不得|切勿|绝对不能|不可跳过|必须遵守|核心红线|硬红线|安全红线|硬性禁令|"
+    r"\b(?:MUST NOT|DO NOT|NEVER|STRICTLY FORBIDDEN|PROHIBITED|CRITICAL RULE|HARD CONSTRAINT|NON-NEGOTIABLE)\b)",
+    re.IGNORECASE,
+)
+
+
+def load_invariants_terms(invariants_path: Union[str, Path]) -> list[str]:
+    """Load DriftRadar v3.0 `invariants.v1.json` witness/alias/YAML/CiteFlow terms for zero-drop protection."""
+    p = Path(invariants_path)
+    if not p.is_file():
+        raise FileNotFoundError(f"Invariants file not found: {p}")
+    raw = json.loads(p.read_text(encoding="utf-8"))
+    items: list[Any]
+    if isinstance(raw, dict):
+        items = raw.get("canonical_invariants") or raw.get("invariants") or []
+    elif isinstance(raw, list):
+        items = raw
+    else:
+        items = []
+
+    terms: list[str] = []
+    seen_low: set[str] = set()
+
+    def _add(val: Any) -> None:
+        if val is None or isinstance(val, bool):
+            return
+        if isinstance(val, (list, tuple)):
+            for sub in val:
+                _add(sub)
+            return
+        if isinstance(val, dict):
+            for k in ("canonical_coord", "witness_value", "symbol", "value"):
+                if k in val:
+                    _add(val[k])
+            return
+        s = str(val).strip()
+        if len(s) < 2:
+            return
+        low = s.lower()
+        if low not in seen_low:
+            seen_low.add(low)
+            terms.append(s)
+
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        for key in ("code_aliases", "yaml_keys", "witness_values", "canonical_coord", "canonical_coords"):
+            if key in item:
+                _add(item[key])
+        auth = item.get("authoritative_source")
+        if isinstance(auth, dict) and auth.get("canonical_coord"):
+            _add(auth["canonical_coord"])
+        for src in item.get("other_sources") or []:
+            if isinstance(src, dict) and src.get("canonical_coord"):
+                _add(src["canonical_coord"])
+        for conf in item.get("conflicts") or []:
+            if isinstance(conf, dict) and conf.get("witness_value") is not None:
+                _add(conf["witness_value"])
+    return terms
+
+
+def _compile_preserved_matchers(
+    preserved_patterns: Optional[Sequence[Union[str, re.Pattern[str]]]],
+) -> tuple[list[str], list[re.Pattern[str]]]:
+    """Split preserved patterns into fast lowercase literals and safe compiled regexes."""
+    if not preserved_patterns:
+        return [], []
+    literals: list[str] = []
+    regexes: list[re.Pattern[str]] = []
+    seen_lit: set[str] = set()
+    for pat in preserved_patterns:
+        if isinstance(pat, re.Pattern):
+            regexes.append(pat)
+        elif isinstance(pat, str):
+            s = pat.strip()
+            if not s:
+                continue
+            low = s.lower()
+            if low not in seen_lit:
+                seen_lit.add(low)
+                literals.append(low)
+            # If the string looks like a regex expression (e.g. `INV-\d{4}`), also compile safely
+            if any(ch in s for ch in ("\\", "[", "(", "|", "+", "*", "?", "^", "$", "{")):
+                try:
+                    regexes.append(validate_safe_regex(s, field_name="preserved_pattern"))
+                except ValueError:
+                    pass
+    return literals, regexes
+
+
+def _line_is_invariant_protected(
+    line: str,
+    stripped: str,
+    literals: list[str],
+    regexes: list[re.Pattern[str]],
+) -> bool:
+    if CITEFLOW_COORD_RE.search(stripped):
+        return True
+    if "|" in line and not _MD_SEPARATOR_ROW_RE.match(line) and _MD_NUMERIC_TABLE_ROW_RE.match(line):
+        return True
+    if _PINNED_CONSTRAINT_LINE_RE.search(stripped):
+        return True
+    if literals:
+        low = stripped.lower()
+        for lit in literals:
+            if lit in low:
+                return True
+    for rx in regexes:
+        if rx.search(stripped):
+            return True
+    return False
+
 
 def trim_verbose_text(
     text: str,
@@ -50,45 +178,95 @@ def trim_verbose_text(
     tail_lines: int = 5,
     max_salient_middle: int = 4,
     orig_tokens: Optional[int] = None,
+    preserved_patterns: Optional[Sequence[Union[str, re.Pattern[str]]]] = None,
 ) -> tuple[str, int]:
-    """Structurally trim an oversized tool output while preserving head, tail, and salient lines."""
+    """Structurally trim an oversized tool output while guaranteeing zero-drop on invariants,
+    CiteFlow coordinates, Markdown numeric/currency table rows, pinned constraints, and salient lines.
+    """
+    literals, regexes = _compile_preserved_matchers(preserved_patterns)
     lines = text.splitlines()
     if len(lines) <= head_lines + tail_lines + 3:
         if len(text) <= 1400:
             return text, 0
         head = text[:520]
         tail = text[-420:]
+        middle_blob = text[520:-420]
+        # Protect any CiteFlow coordinates or explicit preserved patterns in single-line blobs
+        preserved_snippets: list[str] = []
+        seen_snip: set[str] = set()
+        for m in CITEFLOW_COORD_RE.finditer(middle_blob):
+            s = m.group(0)
+            if s not in seen_snip:
+                seen_snip.add(s)
+                preserved_snippets.append(s)
+        low_mid = middle_blob.lower()
+        for lit in literals:
+            pos = low_mid.find(lit)
+            if pos >= 0:
+                snippet = middle_blob[max(0, pos - 24) : min(len(middle_blob), pos + len(lit) + 24)].strip()
+                if snippet and snippet not in seen_snip:
+                    seen_snip.add(snippet)
+                    preserved_snippets.append(snippet)
+        for rx in regexes:
+            for m in rx.finditer(middle_blob):
+                s = m.group(0).strip()
+                if s and s not in seen_snip:
+                    seen_snip.add(s)
+                    preserved_snippets.append(s)
+                    if len(preserved_snippets) >= 24:
+                        break
+
         omitted_chars = len(text) - len(head) - len(tail)
         orig_tok = orig_tokens if orig_tokens is not None and orig_tokens > 0 else estimate_tokens(text, model=model_name)
-        edge_tok = estimate_tokens(head + "\n" + tail, model=model_name)
+        preserved_block = (
+            "\n[Preserved invariants:]\n" + "\n".join(preserved_snippets)
+            if preserved_snippets
+            else ""
+        )
+        edge_tok = estimate_tokens(head + preserved_block + "\n" + tail, model=model_name)
         omitted_tok = max(0, orig_tok - edge_tok)
-        trimmed = f"{head}\n[... ContextMRI trimmed {omitted_chars} chars (~{omitted_tok} tokens) ...]\n{tail}"
-        saved = max(0, orig_tok - estimate_tokens(trimmed, model=model_name))
-        return trimmed, saved
+        trimmed = (
+            f"{head}\n[... ContextMRI trimmed {omitted_chars} chars (~{omitted_tok} tokens) ...]"
+            f"{preserved_block}\n{tail}"
+        )
+        new_tok = estimate_tokens(trimmed, model=model_name)
+        if new_tok >= orig_tok * 0.78:
+            return text, 0
+        return trimmed, max(0, orig_tok - new_tok)
 
     head = lines[:head_lines]
     tail = lines[-tail_lines:]
     middle = lines[head_lines:-tail_lines]
 
+    protected: list[str] = []
+    seen_protected: set[str] = set()
     salient: list[str] = []
     seen_salient: set[str] = set()
+
     for ln in middle:
         stripped = ln.strip()
-        if not stripped or stripped in seen_salient:
+        if not stripped:
             continue
-        if _SALIENT_LINE_RE.search(stripped):
+        if _line_is_invariant_protected(ln, stripped, literals, regexes):
+            if stripped not in seen_protected:
+                protected.append(ln)
+                seen_protected.add(stripped)
+            continue
+        if len(salient) < max_salient_middle and stripped not in seen_salient and _SALIENT_LINE_RE.search(stripped):
             salient.append(ln)
             seen_salient.add(stripped)
-            if len(salient) >= max_salient_middle:
-                break
 
+    kept_middle = [*protected, *salient]
     orig_tok = orig_tokens if orig_tokens is not None and orig_tokens > 0 else estimate_tokens(text, model=model_name)
-    kept_preview_tok = estimate_tokens("\n".join([*head, *salient, *tail]), model=model_name)
-    omitted_count = max(0, len(middle) - len(salient))
+    kept_preview_tok = estimate_tokens("\n".join([*head, *kept_middle, *tail]), model=model_name)
+    omitted_count = max(0, len(middle) - len(kept_middle))
     omitted_tok = max(0, orig_tok - kept_preview_tok)
     marker = f"[... ContextMRI trimmed {omitted_count} noisy lines (~{omitted_tok} tokens) ...]"
 
     pieces = [*head, marker]
+    if protected:
+        pieces.append("[Preserved invariant lines:]")
+        pieces.extend(protected)
     if salient:
         pieces.append("[Preserved salient lines:]")
         pieces.extend(salient)
@@ -102,6 +280,14 @@ def trim_verbose_text(
 
 
 _DANGLING_STUB_TEXT = "[ContextMRI Repaired Dangling Call: execution interrupted before tool output was recorded.]"
+
+
+def _restore_raw_content(blk: ContextBlock) -> Any:
+    """Return preserved multimodal raw_content when the block was untouched by surgery."""
+    raw = blk.metadata.get("raw_content")
+    if raw is not None and blk.metadata.get("surgery_origin") is None:
+        return copy.deepcopy(raw)
+    return blk.content
 
 
 def repair_tool_blocks(
@@ -145,7 +331,6 @@ def repair_tool_blocks(
                         break
                 i += 1
             if not needs_repair and reply_idxs:
-                # Ensure replies are contiguous immediately after this assistant/tool_call group
                 sorted_r = sorted(reply_idxs)
                 if sorted_r[0] != i or sorted_r[-1] - sorted_r[0] + 1 != len(sorted_r):
                     needs_repair = True
@@ -260,6 +445,8 @@ def blocks_to_openai_messages(
     """Convert normalized ContextBlocks into strict replay-ready OpenAI Chat `messages`.
 
     Guarantees:
+    - Preserves `role == "developer"` verbatim (never downgrades to `"system"`).
+    - Preserves untouched multimodal `raw_content` (e.g. `image_url` / `input_image` lists).
     - Consecutive assistant text + tool_call blocks in the same turn are merged cleanly.
     - By default each call has exactly one adjacent reply or a synthetic interruption stub.
     - With repairs disabled, preserve unmatched replies and duplicate IDs for replay diagnostics.
@@ -279,17 +466,20 @@ def blocks_to_openai_messages(
             continue
 
         if blk.block_type == "system" or blk.role in {"system", "developer"}:
-            messages.append({"role": "system", "content": blk.content})
+            role_out = "developer" if blk.role == "developer" else "system"
+            messages.append({"role": role_out, "content": _restore_raw_content(blk)})
             i += 1
             continue
 
         if blk.block_type == "user" or blk.role == "user":
-            messages.append({"role": "user", "content": blk.content})
+            messages.append({"role": "user", "content": _restore_raw_content(blk)})
             i += 1
             continue
 
         if blk.block_type in {"assistant", "tool_call"}:
             text_parts: list[str] = []
+            raw_content_candidate: Any = None
+            assistant_block_count = 0
             tool_calls: list[dict[str, Any]] = []
             used_ids: set[str] = set()
             replies: dict[int, tuple[str, str]] = {}
@@ -303,6 +493,9 @@ def blocks_to_openai_messages(
                 if not repair_dangling_calls and i != start and cur.starts_assistant_message:
                     break
                 if cur.block_type == "assistant":
+                    assistant_block_count += 1
+                    if cur.metadata.get("raw_content") is not None and cur.metadata.get("surgery_origin") is None:
+                        raw_content_candidate = copy.deepcopy(cur.metadata["raw_content"])
                     if cur.content.strip():
                         text_parts.append(cur.content)
                 elif cur.block_type == "tool_call":
@@ -331,20 +524,23 @@ def blocks_to_openai_messages(
                         dangling_here.append((call_id, tname))
                 i += 1
 
+            if assistant_block_count == 1 and raw_content_candidate is not None:
+                asst_content: Any = raw_content_candidate
+            else:
+                asst_content = "\n".join(text_parts) if text_parts else (None if tool_calls else "")
+
             msg: dict[str, Any] = {
                 "role": "assistant",
-                "content": "\n".join(text_parts) if text_parts else (None if tool_calls else ""),
+                "content": asst_content,
             }
             if tool_calls:
                 msg["tool_calls"] = tool_calls
             messages.append(msg)
 
-            # Keep parallel results in source order and contiguous even when an
-            # unrelated or duplicate result was recorded in the same batch.
             for idx in sorted(replies):
                 reply = blocks[idx]
                 call_id, tname = replies[idx]
-                tool_msg = {"role": "tool", "tool_call_id": call_id, "content": reply.content}
+                tool_msg = {"role": "tool", "tool_call_id": call_id, "content": _restore_raw_content(reply)}
                 if reply.tool_name:
                     tool_msg["name"] = tname
                 messages.append(tool_msg)
@@ -363,7 +559,6 @@ def blocks_to_openai_messages(
 
         if blk.block_type == "tool_result" and i not in paired_results:
             if repair_dangling_calls:
-                # Preserve orphaned data without inventing another user instruction.
                 label = blk.tool_name or "tool"
                 if blk.tool_call_id:
                     label += f", id={blk.tool_call_id}"
@@ -378,19 +573,73 @@ def blocks_to_openai_messages(
     return messages, repaired_count
 
 
+def _attach_cache_control(item: dict[str, Any], blk: ContextBlock) -> dict[str, Any]:
+    cc = blk.metadata.get("cache_control")
+    if isinstance(cc, dict) and cc and "cache_control" not in item:
+        item["cache_control"] = copy.deepcopy(cc)
+    return item
+
+
+def _build_anthropic_thinking_block(
+    blk: ContextBlock,
+    *,
+    repair_dangling_calls: bool,
+) -> Optional[dict[str, Any]]:
+    meta = blk.metadata
+    is_redacted = (
+        meta.get("raw_thinking_type") == "redacted_thinking"
+        or meta.get("thinking_type") == "redacted_thinking"
+        or meta.get("raw_type") == "redacted_thinking"
+        or bool(meta.get("redacted_thinking"))
+        or bool(meta.get("is_redacted"))
+    )
+    if is_redacted:
+        data_val = meta.get("redacted_data") or meta.get("data")
+        if isinstance(data_val, str) and data_val.strip():
+            out: dict[str, Any] = {"type": "redacted_thinking", "data": data_val}
+            return _attach_cache_control(out, blk)
+        if blk.content.strip():
+            out = {"type": "redacted_thinking", "data": blk.content}
+            return _attach_cache_control(out, blk)
+        return None
+
+    sig = meta.get("signature")
+    if isinstance(sig, str) and sig.strip():
+        out = {"type": "thinking", "thinking": blk.content, "signature": sig}
+        return _attach_cache_control(out, blk)
+
+    # Diagnostic raw replay preserves unsigned Anthropic thinking blocks so validator can flag them
+    if not repair_dangling_calls and (
+        meta.get("raw_type") == "thinking"
+        or meta.get("raw_thinking_type") == "thinking"
+        or meta.get("thinking_type") == "thinking"
+    ):
+        out = {"type": "thinking", "thinking": blk.content}
+        return _attach_cache_control(out, blk)
+    return None
+
+
 def blocks_to_anthropic_payload(
-    blocks: list[ContextBlock], *, model_name: str, repair_dangling_calls: bool = True
+    blocks: list[ContextBlock],
+    *,
+    model_name: str,
+    repair_dangling_calls: bool = True,
+    preserve_thinking_blocks: bool = True,
 ) -> dict[str, Any]:
-    """Convert ContextBlocks into an Anthropic Messages API payload.
+    """Convert ContextBlocks directly into a thinking-safe Anthropic Messages API payload.
 
     Guarantees:
-    - All system blocks move to top-level `system` with an ephemeral KV `cache_control` breakpoint.
-    - ZERO `role="system"` entries inside `messages[]`.
-    - Strict `user` / `assistant` alternation (consecutive same-role turns merged cleanly).
-    - By default, every `tool_use` has a matching `tool_result` in the immediately following `user` turn.
-      Disable repairs to diagnose the original pairing during A/B replay.
+    - Preserves `thinking` (with `signature`) and `redacted_thinking` (with `data`) verbatim
+      BEFORE `text` / `tool_use` blocks inside assistant turns when `preserve_thinking_blocks=True`.
+    - Preserves `cache_control` markers (including 1h TTL) and untouched multimodal parts.
+    - All system/developer blocks move to top-level `system` with an ephemeral `cache_control` fallback.
+    - ZERO `role="system"` entries inside `messages[]`; strict `user` / `assistant` alternation.
+    - Every `tool_use` has a matching `tool_result` leading the immediately following `user` turn.
     """
-    openai_msgs, _ = blocks_to_openai_messages(blocks, repair_dangling_calls=repair_dangling_calls)
+    pairs = _pair_tool_results(blocks)[0] if repair_dangling_calls else {}
+    paired_results = set(pairs.values())
+    reserved = {b.tool_call_id for b in blocks if b.block_type == "tool_call" and b.tool_call_id}
+
     system_blocks: list[dict[str, Any]] = []
     anth_messages: list[dict[str, Any]] = []
 
@@ -398,54 +647,156 @@ def blocks_to_anthropic_payload(
         if not content_blocks:
             return
         if anth_messages and anth_messages[-1]["role"] == role:
-            anth_messages[-1]["content"].extend(content_blocks)
+            if role == "assistant":
+                # Keep thinking/redacted_thinking strictly before text/tool_use if merging turns
+                existing = anth_messages[-1]["content"]
+                incoming_thinking = [b for b in content_blocks if b.get("type") in {"thinking", "redacted_thinking"}]
+                incoming_other = [b for b in content_blocks if b.get("type") not in {"thinking", "redacted_thinking"}]
+                if incoming_thinking:
+                    existing_thinking = [b for b in existing if b.get("type") in {"thinking", "redacted_thinking"}]
+                    existing_other = [b for b in existing if b.get("type") not in {"thinking", "redacted_thinking"}]
+                    anth_messages[-1]["content"] = [*existing_thinking, *incoming_thinking, *existing_other, *incoming_other]
+                else:
+                    existing.extend(incoming_other)
+            else:
+                anth_messages[-1]["content"].extend(content_blocks)
         else:
             anth_messages.append({"role": role, "content": list(content_blocks)})
 
-    for m in openai_msgs:
-        role = m.get("role")
-        if role in {"system", "developer"}:
-            txt = str(m.get("content") or "").strip()
-            if txt:
-                system_blocks.append({"type": "text", "text": txt})
-        elif role == "user":
-            txt = str(m.get("content") or "").strip()
-            if txt:
-                _append_msg("user", [{"type": "text", "text": txt}])
-        elif role == "assistant":
-            c_blocks: list[dict[str, Any]] = []
-            txt = str(m.get("content") or "").strip()
-            if txt:
-                c_blocks.append({"type": "text", "text": txt})
-            for tc in m.get("tool_calls") or []:
-                fn = tc.get("function") or {}
-                raw_args = fn.get("arguments") or "{}"
-                try:
-                    parsed_in = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
-                except json.JSONDecodeError:
-                    parsed_in = {"raw": str(raw_args)}
-                c_blocks.append(
-                    {
+    i = 0
+    n = len(blocks)
+    while i < n:
+        blk = blocks[i]
+        if blk.block_type == "system" or blk.role in {"system", "developer"}:
+            raw_c = blk.metadata.get("raw_content")
+            if isinstance(raw_c, list) and blk.metadata.get("surgery_origin") is None:
+                for part in raw_c:
+                    if isinstance(part, dict) and part.get("type"):
+                        system_blocks.append(copy.deepcopy(part))
+            else:
+                txt = blk.content.strip()
+                if txt:
+                    system_blocks.append(_attach_cache_control({"type": "text", "text": txt}, blk))
+            i += 1
+            continue
+
+        if blk.block_type == "user" or blk.role == "user":
+            raw_c = blk.metadata.get("raw_content")
+            if isinstance(raw_c, list) and blk.metadata.get("surgery_origin") is None and all(
+                isinstance(p, dict) and p.get("type") in {"text", "image", "document", "tool_result"}
+                for p in raw_c
+            ):
+                parts = copy.deepcopy(raw_c)
+                if parts and isinstance(blk.metadata.get("cache_control"), dict):
+                    _attach_cache_control(parts[-1], blk)
+                _append_msg("user", parts)
+            else:
+                txt = blk.content.strip()
+                if txt:
+                    _append_msg("user", [_attach_cache_control({"type": "text", "text": txt}, blk)])
+            i += 1
+            continue
+
+        if blk.block_type in {"assistant", "tool_call", "thinking"}:
+            thinking_parts: list[dict[str, Any]] = []
+            body_parts: list[dict[str, Any]] = []
+            used_ids: set[str] = set()
+            replies: dict[int, tuple[str, str]] = {}
+            dangling_here: list[tuple[str, str]] = []
+            turn = blk.turn_index
+            start = i
+
+            while i < n and blocks[i].turn_index == turn and blocks[i].block_type in {"assistant", "tool_call", "thinking"}:
+                cur = blocks[i]
+                if not repair_dangling_calls and i != start and cur.starts_assistant_message:
+                    break
+                if cur.block_type == "thinking":
+                    if preserve_thinking_blocks:
+                        tb = _build_anthropic_thinking_block(cur, repair_dangling_calls=repair_dangling_calls)
+                        if tb is not None:
+                            thinking_parts.append(tb)
+                elif cur.block_type == "assistant":
+                    raw_c = cur.metadata.get("raw_content")
+                    if isinstance(raw_c, list) and cur.metadata.get("surgery_origin") is None and all(
+                        isinstance(p, dict) and p.get("type") == "text" for p in raw_c
+                    ):
+                        body_parts.extend(copy.deepcopy(raw_c))
+                    elif cur.content.strip():
+                        body_parts.append(_attach_cache_control({"type": "text", "text": cur.content}, cur))
+                elif cur.block_type == "tool_call":
+                    call_id = cur.tool_call_id or ""
+                    if repair_dangling_calls and (not call_id.strip() or call_id in used_ids):
+                        call_id = f"call_{i:03d}"
+                        while call_id in reserved or call_id in used_ids:
+                            call_id += "_"
+                    used_ids.add(call_id)
+                    tname = cur.tool_name or "tool"
+                    args_obj = cur.metadata.get("tool_input")
+                    if not isinstance(args_obj, dict):
+                        args_obj = {} if args_obj is None else {"value": args_obj}
+                    tu_block: dict[str, Any] = {
                         "type": "tool_use",
-                        "id": tc["id"],
-                        "name": str(fn.get("name") or "tool"),
-                        "input": parsed_in if isinstance(parsed_in, dict) else {"value": parsed_in},
+                        "id": call_id,
+                        "name": tname,
+                        "input": copy.deepcopy(args_obj),
                     }
-                )
-            _append_msg("assistant", c_blocks)
-        elif role == "tool":
-            _append_msg(
-                "user",
-                [
+                    body_parts.append(_attach_cache_control(tu_block, cur))
+                    if i in pairs:
+                        replies[pairs[i]] = (call_id, tname)
+                    elif repair_dangling_calls:
+                        dangling_here.append((call_id, tname))
+                i += 1
+
+            combined_asst = [*thinking_parts, *body_parts]
+            if combined_asst:
+                _append_msg("assistant", combined_asst)
+
+            tool_results_for_turn: list[dict[str, Any]] = []
+            for idx in sorted(replies):
+                reply = blocks[idx]
+                call_id, _tname = replies[idx]
+                tr: dict[str, Any] = {
+                    "type": "tool_result",
+                    "tool_use_id": call_id,
+                    "content": reply.content,
+                }
+                if reply.is_error and reply.metadata.get("explicit_is_error") is True:
+                    tr["is_error"] = True
+                tool_results_for_turn.append(_attach_cache_control(tr, reply))
+
+            for d_id, _d_name in dangling_here:
+                tool_results_for_turn.append(
                     {
                         "type": "tool_result",
-                        "tool_use_id": m["tool_call_id"],
-                        "content": str(m.get("content") or ""),
+                        "tool_use_id": d_id,
+                        "content": _DANGLING_STUB_TEXT,
                     }
-                ],
-            )
+                )
 
-    if system_blocks:
+            if tool_results_for_turn:
+                _append_msg("user", tool_results_for_turn)
+            continue
+
+        if blk.block_type == "tool_result" and i not in paired_results:
+            if repair_dangling_calls:
+                label = blk.tool_name or "tool"
+                if blk.tool_call_id:
+                    label += f", id={blk.tool_call_id}"
+                _append_msg("assistant", [{"type": "text", "text": f"[Unpaired Tool Result: {label}]\n{blk.content}"}])
+            else:
+                _append_msg(
+                    "user",
+                    [
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": blk.tool_call_id or "",
+                            "content": blk.content,
+                        }
+                    ],
+                )
+        i += 1
+
+    if system_blocks and "cache_control" not in system_blocks[-1]:
         system_blocks[-1]["cache_control"] = {"type": "ephemeral"}
 
     # Anthropic Messages API strictly requires messages[0].role == "user"
@@ -463,61 +814,313 @@ def blocks_to_anthropic_payload(
 
 
 def blocks_to_responses_payload(
-    blocks: list[ContextBlock], *, model_name: str, repair_dangling_calls: bool = True
+    blocks: list[ContextBlock],
+    *,
+    model_name: str,
+    repair_dangling_calls: bool = True,
+    preserve_reasoning_items: bool = True,
 ) -> dict[str, Any]:
-    """Build a Responses payload, optionally retaining unpaired items for A/B diagnostics."""
-    openai_msgs, _ = blocks_to_openai_messages(blocks, repair_dangling_calls=repair_dangling_calls)
+    """Build an OpenAI Responses API payload directly from blocks, preserving reasoning items & multimodal input."""
+    pairs = _pair_tool_results(blocks)[0] if repair_dangling_calls else {}
+    paired_results = set(pairs.values())
+    reserved = {b.tool_call_id for b in blocks if b.block_type == "tool_call" and b.tool_call_id}
+
     instructions_parts: list[str] = []
     items: list[dict[str, Any]] = []
+    i = 0
+    n = len(blocks)
 
-    for m in openai_msgs:
-        role = m.get("role")
-        if role in {"system", "developer"}:
-            txt = str(m.get("content") or "").strip()
+    while i < n:
+        blk = blocks[i]
+        if blk.block_type == "system" or blk.role in {"system", "developer"}:
+            txt = blk.content.strip()
             if txt:
                 instructions_parts.append(txt)
-        elif role == "user":
-            items.append(
-                {
-                    "type": "message",
-                    "role": "user",
-                    "content": [{"type": "input_text", "text": str(m.get("content") or "")}],
-                }
-            )
-        elif role == "assistant":
-            txt = str(m.get("content") or "").strip()
-            if txt:
+            i += 1
+            continue
+
+        if blk.block_type == "user" or blk.role == "user":
+            raw_c = blk.metadata.get("raw_content")
+            if isinstance(raw_c, list) and blk.metadata.get("surgery_origin") is None:
+                items.append({"type": "message", "role": "user", "content": copy.deepcopy(raw_c)})
+            else:
+                items.append(
+                    {
+                        "type": "message",
+                        "role": "user",
+                        "content": [{"type": "input_text", "text": blk.content}],
+                    }
+                )
+            i += 1
+            continue
+
+        if blk.block_type in {"assistant", "tool_call", "thinking"}:
+            text_parts: list[str] = []
+            reasoning_items: list[dict[str, Any]] = []
+            fn_calls: list[dict[str, Any]] = []
+            used_ids: set[str] = set()
+            replies: dict[int, tuple[str, str]] = {}
+            dangling_here: list[tuple[str, str]] = []
+            turn = blk.turn_index
+            start = i
+
+            while i < n and blocks[i].turn_index == turn and blocks[i].block_type in {"assistant", "tool_call", "thinking"}:
+                cur = blocks[i]
+                if not repair_dangling_calls and i != start and cur.starts_assistant_message:
+                    break
+                if cur.block_type == "thinking":
+                    if preserve_reasoning_items:
+                        meta = cur.metadata
+                        enc = meta.get("encrypted_content")
+                        raw_reasoning = meta.get("reasoning_item")
+                        if isinstance(raw_reasoning, dict):
+                            reasoning_items.append(copy.deepcopy(raw_reasoning))
+                        elif enc or meta.get("responses_reasoning"):
+                            r_item: dict[str, Any] = {"type": "reasoning"}
+                            if meta.get("reasoning_id"):
+                                r_item["id"] = str(meta["reasoning_id"])
+                            if cur.content.strip():
+                                r_item["summary"] = [{"type": "summary_text", "text": cur.content}]
+                            if enc:
+                                r_item["encrypted_content"] = str(enc)
+                            reasoning_items.append(r_item)
+                elif cur.block_type == "assistant":
+                    if cur.content.strip():
+                        text_parts.append(cur.content)
+                elif cur.block_type == "tool_call":
+                    call_id = cur.tool_call_id or ""
+                    if repair_dangling_calls and (not call_id.strip() or call_id in used_ids):
+                        call_id = f"call_{i:03d}"
+                        while call_id in reserved or call_id in used_ids:
+                            call_id += "_"
+                    used_ids.add(call_id)
+                    tname = cur.tool_name or "tool"
+                    args_obj = cur.metadata.get("tool_input")
+                    args_str = json.dumps(args_obj, ensure_ascii=False, sort_keys=True) if isinstance(args_obj, dict) else "{}"
+                    fn_calls.append(
+                        {
+                            "type": "function_call",
+                            "call_id": call_id,
+                            "name": tname,
+                            "arguments": args_str,
+                        }
+                    )
+                    if i in pairs:
+                        replies[pairs[i]] = (call_id, tname)
+                    elif repair_dangling_calls:
+                        dangling_here.append((call_id, tname))
+                i += 1
+
+            items.extend(reasoning_items)
+            if text_parts:
                 items.append(
                     {
                         "type": "message",
                         "role": "assistant",
-                        "content": [{"type": "output_text", "text": txt}],
+                        "content": [{"type": "output_text", "text": "\n".join(text_parts)}],
                     }
                 )
-            for tc in m.get("tool_calls") or []:
-                fn = tc.get("function") or {}
+            items.extend(fn_calls)
+
+            for idx in sorted(replies):
+                reply = blocks[idx]
+                call_id, _tname = replies[idx]
                 items.append(
                     {
-                        "type": "function_call",
-                        "call_id": tc["id"],
-                        "name": str(fn.get("name") or "tool"),
-                        "arguments": str(fn.get("arguments") or "{}"),
+                        "type": "function_call_output",
+                        "call_id": call_id,
+                        "output": reply.content,
                     }
                 )
-        elif role == "tool":
-            items.append(
-                {
-                    "type": "function_call_output",
-                    "call_id": m["tool_call_id"],
-                    "output": str(m.get("content") or ""),
-                }
-            )
+            for d_id, _d_name in dangling_here:
+                items.append(
+                    {
+                        "type": "function_call_output",
+                        "call_id": d_id,
+                        "output": _DANGLING_STUB_TEXT,
+                    }
+                )
+            continue
+
+        if blk.block_type == "tool_result" and i not in paired_results:
+            if repair_dangling_calls:
+                label = blk.tool_name or "tool"
+                if blk.tool_call_id:
+                    label += f", id={blk.tool_call_id}"
+                items.append(
+                    {
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [{"type": "output_text", "text": f"[Unpaired Tool Result: {label}]\n{blk.content}"}],
+                    }
+                )
+            else:
+                items.append(
+                    {
+                        "type": "function_call_output",
+                        "call_id": blk.tool_call_id or "",
+                        "output": blk.content,
+                    }
+                )
+        i += 1
 
     return {
         "model": model_name,
         "instructions": "\n\n".join(instructions_parts),
         "input": items,
     }
+
+
+def blocks_to_gemini_payload(
+    blocks: list[ContextBlock],
+    *,
+    model_name: str,
+    repair_dangling_calls: bool = True,
+) -> dict[str, Any]:
+    """Convert ContextBlocks into a Google Gemini `generate_content` payload (`system_instruction` + `contents`)."""
+    pairs = _pair_tool_results(blocks)[0] if repair_dangling_calls else {}
+    paired_results = set(pairs.values())
+    system_parts: list[dict[str, Any]] = []
+    contents: list[dict[str, Any]] = []
+
+    def _append_turn(role: str, parts: list[dict[str, Any]]) -> None:
+        if not parts:
+            return
+        if contents and contents[-1]["role"] == role:
+            contents[-1]["parts"].extend(parts)
+        else:
+            contents.append({"role": role, "parts": list(parts)})
+
+    i = 0
+    n = len(blocks)
+    while i < n:
+        blk = blocks[i]
+        if blk.block_type == "system" or blk.role in {"system", "developer"}:
+            if blk.content.strip():
+                system_parts.append({"text": blk.content})
+            i += 1
+            continue
+        if blk.block_type == "user" or blk.role == "user":
+            raw_parts = blk.metadata.get("raw_parts")
+            if isinstance(raw_parts, list) and blk.metadata.get("surgery_origin") is None:
+                _append_turn("user", copy.deepcopy(raw_parts))
+            elif blk.content.strip():
+                _append_turn("user", [{"text": blk.content}])
+            i += 1
+            continue
+        if blk.block_type in {"assistant", "tool_call", "thinking"}:
+            model_parts: list[dict[str, Any]] = []
+            replies: dict[int, tuple[str, str]] = {}
+            dangling_here: list[tuple[str, str]] = []
+            turn = blk.turn_index
+            while i < n and blocks[i].turn_index == turn and blocks[i].block_type in {"assistant", "tool_call", "thinking"}:
+                cur = blocks[i]
+                if cur.block_type == "thinking":
+                    if cur.content.strip():
+                        tp: dict[str, Any] = {"thought": True, "text": cur.content}
+                        if cur.metadata.get("thoughtSignature"):
+                            tp["thoughtSignature"] = cur.metadata["thoughtSignature"]
+                        model_parts.append(tp)
+                elif cur.block_type == "assistant":
+                    if cur.content.strip():
+                        model_parts.append({"text": cur.content})
+                elif cur.block_type == "tool_call":
+                    tname = cur.tool_name or "tool"
+                    cid = cur.tool_call_id or f"fc_{i:03d}"
+                    args_obj = cur.metadata.get("tool_input")
+                    fc: dict[str, Any] = {
+                        "name": tname,
+                        "args": copy.deepcopy(args_obj) if isinstance(args_obj, dict) else {},
+                    }
+                    if cur.tool_call_id:
+                        fc["id"] = cid
+                    model_parts.append({"functionCall": fc})
+                    if i in pairs:
+                        replies[pairs[i]] = (cid, tname)
+                    elif repair_dangling_calls:
+                        dangling_here.append((cid, tname))
+                i += 1
+            _append_turn("model", model_parts)
+
+            resp_parts: list[dict[str, Any]] = []
+            for idx in sorted(replies):
+                reply = blocks[idx]
+                cid, tname = replies[idx]
+                fr: dict[str, Any] = {"name": tname, "response": {"content": reply.content}}
+                if reply.tool_call_id:
+                    fr["id"] = cid
+                resp_parts.append({"functionResponse": fr})
+            for d_id, d_name in dangling_here:
+                resp_parts.append(
+                    {"functionResponse": {"id": d_id, "name": d_name, "response": {"content": _DANGLING_STUB_TEXT}}}
+                )
+            _append_turn("user", resp_parts)
+            continue
+
+        if blk.block_type == "tool_result" and i not in paired_results:
+            if repair_dangling_calls:
+                _append_turn("model", [{"text": f"[Unpaired Tool Result: {blk.tool_name or 'tool'}]\n{blk.content}"}])
+            else:
+                _append_turn(
+                    "user",
+                    [{"functionResponse": {"name": blk.tool_name or "tool", "response": {"content": blk.content}}}],
+                )
+        i += 1
+
+    out: dict[str, Any] = {"model": model_name, "contents": contents}
+    if system_parts:
+        out["system_instruction"] = {"parts": system_parts}
+    return out
+
+
+def _collect_present_invariants(
+    blocks: list[ContextBlock],
+    invariant_terms: list[str],
+    extra_patterns: Optional[Sequence[Union[str, re.Pattern[str]]]],
+) -> list[str]:
+    """Collect distinct CiteFlow coordinates and DriftRadar/user invariants present in source blocks."""
+    full_text = "\n".join(b.content for b in blocks if b.content)
+    if not full_text:
+        return []
+    full_low = full_text.lower()
+    present: list[str] = []
+    seen_low: set[str] = set()
+
+    def _add(token: str) -> None:
+        s = token.strip()
+        if len(s) < 2:
+            return
+        low = s.lower()
+        if low not in seen_low:
+            seen_low.add(low)
+            present.append(s)
+
+    for m in CITEFLOW_COORD_RE.finditer(full_text):
+        _add(m.group(0))
+
+    for term in invariant_terms:
+        if term.lower() in full_low:
+            _add(term)
+
+    if extra_patterns:
+        for pat in extra_patterns:
+            if isinstance(pat, re.Pattern):
+                for m in pat.finditer(full_text):
+                    _add(m.group(0))
+            elif isinstance(pat, str):
+                s = pat.strip()
+                if not s:
+                    continue
+                if s.lower() in full_low:
+                    _add(s)
+                elif any(ch in s for ch in ("\\", "[", "(", "|", "+", "*", "?", "^", "$", "{")):
+                    try:
+                        rx = validate_safe_regex(s, field_name="preserved_pattern")
+                        for m in rx.finditer(full_text):
+                            _add(m.group(0))
+                    except ValueError:
+                        pass
+    return present
 
 
 def apply_surgery(
@@ -527,10 +1130,15 @@ def apply_surgery(
     projected_turns: Optional[int] = None,
     cache_mode: CacheModeLiteral = "standard",
     assumed_cache_hit_rate: Optional[float] = None,
+    ttl_tier: CacheTTLTierLiteral = "auto",
+    cache_ttl_hours: float = 1.0,
+    enforce_provider_quantization: bool = False,
+    preserved_patterns: Optional[Sequence[Union[str, re.Pattern[str]]]] = None,
+    invariants_path: Optional[Union[str, Path]] = None,
     _trim_cache: Optional[dict[int, tuple[str, int]]] = None,
     skip_messages: bool = False,
 ) -> SurgeryResult:
-    """Apply a chosen subset of the 4 surgical operations and quantify exact token + KV cache gains."""
+    """Apply a chosen subset of the 4 surgical operations and quantify exact token, invariant & KV cache gains."""
     if actions is None:
         selected: list[SurgeryActionLiteral] = list(ALL_SURGERY_ACTIONS)
     else:
@@ -549,6 +1157,13 @@ def apply_surgery(
     dispositions: dict[int, str] = {b.index: "keep" for b in blocks}
     action_notes: list[str] = []
 
+    # Load DriftRadar v3.0 invariants + combine with caller preserved_patterns
+    loaded_invariant_terms: list[str] = load_invariants_terms(invariants_path) if invariants_path is not None else []
+    combined_preserved: list[Union[str, re.Pattern[str]]] = [*loaded_invariant_terms]
+    if preserved_patterns:
+        combined_preserved.extend(preserved_patterns)
+    tracked_invariants = _collect_present_invariants(blocks, loaded_invariant_terms, preserved_patterns)
+
     # 1. Identify excision indices from stale_tool_bloat (+ dangling calls when pruning)
     excised_indices: set[int] = set()
     excised_dangling = 0
@@ -557,8 +1172,6 @@ def apply_surgery(
             if f.pathology_type == "stale_tool_bloat":
                 excised_indices.update(f.block_indices)
             elif f.pathology_type == "dangling_tool_call":
-                # A late receipt is evidence, not a result available at the time of
-                # the call. Keep both in source order, with an interruption stub.
                 paired = set(_pair_tool_results(blocks)[0].values())
                 orphan_at = {
                     b.tool_call_id: b.index for b in blocks
@@ -571,8 +1184,6 @@ def apply_surgery(
                         continue
                     excised_indices.add(idx)
                     excised_dangling += 1
-        # Findings already contain both indices of each stale pair. Expanding by
-        # raw call ID here would also delete later calls that reused the same ID.
         for i in excised_indices:
             dispositions[i] = "excised"
         if excised_indices:
@@ -601,6 +1212,14 @@ def apply_surgery(
             last_err = f.evidence.get("last_error")
             detail = f"{sample_err}；末次：{last_err}" if last_err and last_err != sample_err else sample_err
             digest_text = f"[ContextMRI Collapsed Retry Spiral] 工具 {tools} 连续失败 {attempts} 次（报错：{detail}）。"
+
+            # Zero-drop guard: preserve any tracked invariant occurring inside collapsed retry blocks
+            if tracked_invariants:
+                collapsed_blob = "\n".join(blocks[i].content for i in target_idxs).lower()
+                kept_invs = [inv for inv in tracked_invariants if inv.lower() in collapsed_blob and inv.lower() not in digest_text.lower()]
+                if kept_invs:
+                    digest_text += f" [Preserved invariants: {', '.join(kept_invs[:12])}]"
+
             anchor = blocks[first_idx]
             spiral_first_to_digest[first_idx] = ContextBlock(
                 block_id="digest",
@@ -652,13 +1271,16 @@ def apply_surgery(
                 new_raw_blocks.append(spiral_first_to_digest[b.index])
             continue
         if b.index in verbose_target_indices:
-            if _trim_cache is not None and b.index in _trim_cache:
+            if _trim_cache is not None and not combined_preserved and b.index in _trim_cache:
                 trimmed_text, saved_tok = _trim_cache[b.index]
             else:
                 trimmed_text, saved_tok = trim_verbose_text(
-                    b.content, model_name=model_name, orig_tokens=b.tokens
+                    b.content,
+                    model_name=model_name,
+                    orig_tokens=b.tokens,
+                    preserved_patterns=combined_preserved or None,
                 )
-                if _trim_cache is not None:
+                if _trim_cache is not None and not combined_preserved:
                     _trim_cache[b.index] = (trimmed_text, saved_tok)
             if saved_tok > 0:
                 dispositions[b.index] = "trimmed"
@@ -713,7 +1335,6 @@ def apply_surgery(
                 )
                 new_raw_blocks.insert(0, primacy_blk)
 
-        # Protocol-safe trailing recency anchor (`role="user"` is 100% legal on OpenAI, Anthropic, and Gemini)
         last_turn = new_raw_blocks[-1].turn_index if new_raw_blocks else 1
         recency_blk = ContextBlock(
             block_id="pin_recency",
@@ -789,6 +1410,27 @@ def apply_surgery(
     if stubbed_dangling > 0:
         action_notes.append(f"自动闭合 {stubbed_dangling} 个悬挂未配对 tool_call，消除重放 HTTP 400 风险。")
 
+    # Quantify zero-drop invariant retention & compaction tier
+    total_invariants_count = len(tracked_invariants)
+    if total_invariants_count > 0:
+        cleaned_blob_low = "\n".join(b.content for b in post_report.blocks if b.content).lower()
+        preserved_invariants_count = sum(1 for inv in tracked_invariants if inv.lower() in cleaned_blob_low)
+        invariants_intact = preserved_invariants_count == total_invariants_count
+    else:
+        preserved_invariants_count = 0
+        invariants_intact = True
+
+    did_bounded_lossy = bool(collapsed_indices) or trimmed_count > 0
+    did_lossless = (
+        bool(excised_indices)
+        or bool(buried_constraints)
+        or stubbed_dangling > 0
+        or (repaired_raw_blocks is not new_raw_blocks)
+    )
+    compaction_tier: CompactionTierLiteral = (
+        "bounded_lossy" if did_bounded_lossy else ("lossless" if did_lossless else "none")
+    )
+
     cache_econ = compute_cache_economics(
         report,
         applied_actions=list(selected),
@@ -798,11 +1440,15 @@ def apply_surgery(
         cache_mode=cache_mode,
         projected_turns=horizon,
         assumed_cache_hit_rate=assumed_cache_hit_rate,
+        ttl_tier=ttl_tier,
+        cache_ttl_hours=cache_ttl_hours,
+        enforce_provider_quantization=enforce_provider_quantization,
     )
 
     return SurgeryResult(
         applied_actions=selected,
         cache_mode=cache_mode,
+        compaction_tier=compaction_tier,
         model_name=model_name,
         original_tokens=orig_tokens,
         cleaned_tokens=cleaned_tokens,
@@ -821,6 +1467,9 @@ def apply_surgery(
         health_score_before=report.health_score,
         health_score_after=post_report.health_score,
         dangling_calls_repaired=repaired_dangling,
+        preserved_invariants_count=preserved_invariants_count,
+        total_invariants_count=total_invariants_count,
+        invariants_intact=invariants_intact,
         cache_economics=cache_econ,
         block_dispositions=dispositions,
         action_notes=action_notes,
@@ -834,6 +1483,11 @@ def build_surgery_matrix(
     report: MRIScanReport,
     *,
     cache_mode: CacheModeLiteral = "standard",
+    ttl_tier: CacheTTLTierLiteral = "auto",
+    cache_ttl_hours: float = 1.0,
+    enforce_provider_quantization: bool = False,
+    preserved_patterns: Optional[Sequence[Union[str, re.Pattern[str]]]] = None,
+    invariants_path: Optional[Union[str, Path]] = None,
     _trim_cache: Optional[dict[int, tuple[str, int]]] = None,
     skip_messages: bool = False,
 ) -> dict[str, SurgeryResult]:
@@ -858,6 +1512,11 @@ def build_surgery_matrix(
                 report,
                 chosen,
                 cache_mode=cache_mode,
+                ttl_tier=ttl_tier,
+                cache_ttl_hours=cache_ttl_hours,
+                enforce_provider_quantization=enforce_provider_quantization,
+                preserved_patterns=preserved_patterns,
+                invariants_path=invariants_path,
                 _trim_cache=shared_cache,
                 skip_messages=skip_messages,
             )
@@ -886,6 +1545,10 @@ def build_export_payload(
         "health_score_before": result.health_score_before,
         "health_score_after": result.health_score_after,
         "dangling_calls_repaired": result.dangling_calls_repaired,
+        "compaction_tier": result.compaction_tier,
+        "preserved_invariants_count": result.preserved_invariants_count,
+        "total_invariants_count": result.total_invariants_count,
+        "invariants_intact": result.invariants_intact,
         "cache_mode": result.cache_mode,
         "cache_verdict": result.cache_economics.verdict if result.cache_economics else None,
         "break_even_turns": result.cache_economics.break_even_turns if result.cache_economics else None,

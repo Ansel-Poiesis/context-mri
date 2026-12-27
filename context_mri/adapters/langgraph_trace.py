@@ -115,9 +115,22 @@ class LangGraphTraceAdapter(TraceAdapter):
         raw_kind = str(msg.get("type") or msg.get("role") or "human").lower()
         role = _LANGCHAIN_TYPE_TO_ROLE.get(raw_kind, "user")
         ts = msg.get("timestamp")
+        resolved_node = node_name or msg.get("langgraph_node")
+        if not resolved_node:
+            for meta_key in ("metadata", "response_metadata", "additional_kwargs"):
+                sub = msg.get(meta_key)
+                if isinstance(sub, dict) and sub.get("langgraph_node"):
+                    resolved_node = sub["langgraph_node"]
+                    break
         extra_meta: dict[str, Any] = {}
-        if node_name:
-            extra_meta["langgraph_node"] = node_name
+        if resolved_node:
+            node_str = str(resolved_node)
+            extra_meta["langgraph_node"] = node_str
+            extra_meta["node_id"] = node_str
+            extra_meta["node_label"] = node_str
+        parent_node = raw_msg.get("parent_node") or msg.get("parent_node") or raw_msg.get("parent_id")
+        if parent_node:
+            extra_meta["parent_id"] = str(parent_node)
 
         if role == "user":
             turn_index += 1
@@ -205,11 +218,13 @@ class LangGraphTraceAdapter(TraceAdapter):
                 session_id = str(data["session_id"])
             if data.get("model"):
                 detected_model = str(data["model"])
+            top_node = data.get("langgraph_node") or data.get("node")
+            top_node_str = str(top_node) if top_node else None
             for msg in self._extract_message_list(data):
                 resp_meta = msg.get("response_metadata") or {}
                 if isinstance(resp_meta, dict) and resp_meta.get("model_name"):
                     detected_model = str(resp_meta["model_name"])
-                turn_index = self._consume_msg(msg, turn_index, blocks)
+                turn_index = self._consume_msg(msg, turn_index, blocks, node_name=top_node_str)
         else:
             for rec in lines:
                 if not isinstance(rec, dict):

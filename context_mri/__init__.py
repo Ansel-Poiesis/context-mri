@@ -1,23 +1,39 @@
-"""ContextMRI v3.0: Agent Context MRI, KV Prompt Cache Economics, Runtime Guard, Deferred MCP Proxy, Regression Diff, SARIF & Local Cockpit."""
+"""ContextMRI v4.0: Agent Context MRI, KV Prompt Cache Economics, Runtime Guard, Hardened Deferred MCP Proxy, Visual Regression Diff, SARIF 2.1.0 & Local Cockpit."""
 
 from .analyzer import analyze_blocks, analyze_trace
 from .cache_economics import compute_cache_economics
-from .diff import MCPDiffReport, TraceDiffReport, diff_mcp_audits, diff_traces, format_diff_markdown
+from .diff import (
+    MCPDiffReport,
+    TraceDiffReport,
+    diff_mcp_audits,
+    diff_traces,
+    format_diff_markdown,
+    render_diff_html_report,
+    write_diff_html_report,
+)
 from .discover import DiscoveredSession, discover_local_sessions
-from .io_utils import atomic_write_text
 from .guard import (
     ContextGuard,
     GuardDecision,
     GuardedAnthropicClient,
     GuardedAsyncAnthropicClient,
+    GuardedAsyncGeminiClient,
     GuardedAsyncOpenAIClient,
+    GuardedAsyncOpenAIResponsesClient,
+    GuardedGeminiClient,
     GuardedOpenAIClient,
+    GuardedOpenAIResponsesClient,
     make_langgraph_context_guard_node,
     wrap_anthropic_client,
     wrap_async_anthropic_client,
+    wrap_async_gemini_client,
     wrap_async_openai_client,
+    wrap_async_openai_responses_client,
+    wrap_gemini_client,
     wrap_openai_client,
+    wrap_openai_responses_client,
 )
+from .io_utils import atomic_write_text
 from .mcp_auditor import (
     MCPAuditReport,
     MCPCIGateResult,
@@ -35,13 +51,24 @@ from .mcp_reporter import render_mcp_html_report, write_mcp_html_report
 from .models import (
     AttentionSlot,
     CacheEconomics,
+    CallUsageSample,
+    ChaosCorrelationSummary,
     ContextBlock,
     MRIScanReport,
     PathologyFinding,
     RoleTokenBreakdown,
     SurgeryAction,
     SurgeryResult,
+    TraceTreeNode,
+    TraceTreeSummary,
     UsageTelemetry,
+)
+from .redactor import (
+    redact_report,
+    redact_surgery_result,
+    redact_text,
+    redact_url,
+    redact_value,
 )
 from .sarif import mcp_audit_to_sarif, report_to_sarif, write_sarif
 from .server import CockpitState, create_cockpit_server, run_cockpit_server
@@ -49,19 +76,23 @@ from .surgeon import (
     ALL_SURGERY_ACTIONS,
     apply_surgery,
     blocks_to_anthropic_payload,
+    blocks_to_gemini_payload,
     blocks_to_openai_messages,
     blocks_to_responses_payload,
     build_export_payload,
     build_surgery_matrix,
     export_messages_json,
+    load_invariants_terms,
 )
 from .tokenizer import estimate_cost_usd, estimate_tokens, get_model_spec
-from .watcher import WatchSnapshot, evaluate_watch_snapshot, run_watch_loop
+from .watcher import WatchSnapshot, evaluate_watch_snapshot, poll_directory_changes, run_watch_loop
 
 __all__ = [
     "ALL_SURGERY_ACTIONS",
     "AttentionSlot",
     "CacheEconomics",
+    "CallUsageSample",
+    "ChaosCorrelationSummary",
     "CockpitState",
     "ContextBlock",
     "ContextGuard",
@@ -71,8 +102,12 @@ __all__ = [
     "GuardDecision",
     "GuardedAnthropicClient",
     "GuardedAsyncAnthropicClient",
+    "GuardedAsyncGeminiClient",
     "GuardedAsyncOpenAIClient",
+    "GuardedAsyncOpenAIResponsesClient",
+    "GuardedGeminiClient",
     "GuardedOpenAIClient",
+    "GuardedOpenAIResponsesClient",
     "MCPAuditReport",
     "MCPCIGateResult",
     "MCPDiffReport",
@@ -83,6 +118,8 @@ __all__ = [
     "SurgeryAction",
     "SurgeryResult",
     "TraceDiffReport",
+    "TraceTreeNode",
+    "TraceTreeSummary",
     "UsageTelemetry",
     "WatchSnapshot",
     "analyze_blocks",
@@ -94,6 +131,7 @@ __all__ = [
     "audit_live_stdio_mcp_server",
     "audit_mcp_tool_definitions",
     "blocks_to_anthropic_payload",
+    "blocks_to_gemini_payload",
     "blocks_to_openai_messages",
     "blocks_to_responses_payload",
     "build_export_payload",
@@ -112,8 +150,16 @@ __all__ = [
     "export_messages_json",
     "format_diff_markdown",
     "get_model_spec",
+    "load_invariants_terms",
     "make_langgraph_context_guard_node",
     "mcp_audit_to_sarif",
+    "poll_directory_changes",
+    "redact_report",
+    "redact_surgery_result",
+    "redact_text",
+    "redact_url",
+    "redact_value",
+    "render_diff_html_report",
     "render_mcp_html_report",
     "report_to_sarif",
     "run_cockpit_server",
@@ -121,10 +167,15 @@ __all__ = [
     "serve_proxy_stdio",
     "wrap_anthropic_client",
     "wrap_async_anthropic_client",
+    "wrap_async_gemini_client",
     "wrap_async_openai_client",
+    "wrap_async_openai_responses_client",
+    "wrap_gemini_client",
     "wrap_openai_client",
+    "wrap_openai_responses_client",
+    "write_diff_html_report",
     "write_mcp_html_report",
     "write_sarif",
 ]
 
-__version__ = "3.1.0"
+__version__ = "4.0.0"

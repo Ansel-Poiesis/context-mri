@@ -89,12 +89,13 @@ class TestGuardPairing(unittest.TestCase):
         self.assertEqual(decision.cache_verdict, "CACHE_TRAP")
 
     def test_anthropic_redact_pii_scrubs_messages_and_system(self):
+        fake_key = "sk-" + "1234567890abcdefghijklmnop"
         guard = ContextGuard(policy="repair_only", redact_pii=True)
         out, decision = guard.optimize_anthropic(
-            system="Owner: ops@example.com key=sk-1234567890abcdefghijklmnop",
-            messages=[{"role": "user", "content": "Contact alice@example.com with sk-1234567890abcdefghijklmnop"}],
+            system=f"Owner: ops@example.com key={fake_key}",
+            messages=[{"role": "user", "content": f"Contact alice@example.com with {fake_key}"}],
         )
         self.assertEqual(decision.decision, "PASS_THROUGH")
-        self.assertNotIn("sk-1234567890abcdefghijklmnop", str(out))
+        self.assertNotIn(fake_key, str(out))
         self.assertNotIn("ops@example.com", str(out["system"]))
         self.assertNotIn("alice@example.com", str(out["messages"]))

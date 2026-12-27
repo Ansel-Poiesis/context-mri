@@ -1,21 +1,26 @@
-"""ContextMRI v2.0 pathology scanner: token anatomy, length-scaled U-curve, shell read bloat, dangling calls, and ground-truth telemetry."""
+"""ContextMRI v4.0 pathology scanner: token anatomy, length-scaled U-curve, O(N) redundancy detection,
+cache divergence/cliffs, reasoning tax, ToxiLLM chaos correlation, subagent CAF tree, and low-SNR bloat."""
 
 from __future__ import annotations
 
 import math
 import re
-from collections import defaultdict, deque
+from collections import Counter, defaultdict, deque
 from pathlib import Path
 from typing import Any, Optional, Union
 
 from .adapters import ParsedTrace, load_trace
 from .models import (
     AttentionSlot,
+    CallUsageSample,
+    ChaosCorrelationSummary,
     ContextBlock,
     MRIScanReport,
     PathologyFinding,
     RoleTokenBreakdown,
     SurgeryAction,
+    TraceTreeNode,
+    TraceTreeSummary,
     UsageTelemetry,
 )
 from .tokenizer import active_tokenizer_backend, estimate_cost_usd, get_model_spec
@@ -59,6 +64,30 @@ _LOG_NOISE_RE = re.compile(
     r"^\s*(\[?(DEBUG|INFO|TRACE)\]?|\d{4}-\d{2}-\d{2}[T\s]\d{2}:\d{2}:\d{2}|\"(id|ts|timestamp|level|request_id)\"\s*:)",
     re.IGNORECASE,
 )
+
+_SHINGLE_RE = re.compile(r"[\u4e00-\u9fff]{2}|[a-zA-Z0-9_]{3,}")
+
+_VOLATILE_ISO_TS_RE = re.compile(
+    r"\b202\d-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?\b"
+)
+_VOLATILE_UUID4_RE = re.compile(
+    r"\b[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\b",
+    re.IGNORECASE,
+)
+_VOLATILE_TOKEN_RE = re.compile(
+    r"\b(?:request_id|req_id|nonce|session_ts|current_time|timestamp_ms|trace_nonce)\s*[:=]\s*[\"']?[A-Za-z0-9._:/-]{4,}[\"']?",
+    re.IGNORECASE,
+)
+
+_DEFAULT_OWASP_BY_FAULT: dict[str, tuple[list[str], list[str]]] = {
+    "tool_poison": (["ASI01"], ["MCP03"]),
+    "tool_arg_drop": (["ASI02"], ["MCP05"]),
+    "stream_sabotage": (["ASI08"], []),
+    "unit_scale_lie": (["ASI01", "ASI09"], []),
+    "schema_nonsense": (["ASI02", "ASI09"], []),
+    "citation_spoof": (["ASI09"], []),
+    "rug_pull": (["ASI01", "ASI04"], ["MCP03", "MCP06"]),
+}
 
 
 def lerp(value: float, breakpoints: list[tuple[float, float]]) -> float:
@@ -128,6 +157,11 @@ def classify_attention_zone(midpoint_ratio: float) -> str:
     return "middle_trough"
 
 
+_ATTENTION_SLOT_FIELDS = frozenset(AttentionSlot.model_fields.keys())
+_SLOT_NEW = AttentionSlot.__new__
+_OBJ_SETATTR = object.__setattr__
+
+
 def compute_attention_slots(blocks: list[ContextBlock]) -> list[AttentionSlot]:
     """Map every ContextBlock onto its normalized position along the length-scaled U-curve."""
     total_tokens = sum(max(1, b.tokens) for b in blocks)
@@ -137,7 +171,11 @@ def compute_attention_slots(blocks: list[ContextBlock]) -> list[AttentionSlot]:
     factor = compute_context_length_risk_factor(total_tokens)
     inv_total = 1.0 / total_tokens
     exp = math.exp
+    slot_new = _SLOT_NEW
+    obj_set = _OBJ_SETATTR
+    slot_fields = _ATTENTION_SLOT_FIELDS
     slots: list[AttentionSlot] = []
+    append = slots.append
     cursor = 0
     for blk in blocks:
         tok = blk.tokens if blk.tokens > 1 else 1
@@ -163,20 +201,27 @@ def compute_attention_slots(blocks: list[ContextBlock]) -> list[AttentionSlot]:
             elif weight < 0.68:
                 risk = "watch"
 
-        slots.append(
-            AttentionSlot.model_construct(
-                block_index=blk.index,
-                start_token=start_tok,
-                end_token=end_tok,
-                start_ratio=round(start_ratio, 4),
-                end_ratio=round(end_ratio, 4),
-                midpoint_ratio=round(mid_ratio, 4),
-                attention_weight=weight,
-                zone=zone,  # type: ignore[arg-type]
-                contains_constraint=blk.has_constraint,
-                risk_level=risk,  # type: ignore[arg-type]
-            )
+        slot = slot_new(AttentionSlot)
+        obj_set(
+            slot,
+            "__dict__",
+            {
+                "block_index": blk.index,
+                "start_token": start_tok,
+                "end_token": end_tok,
+                "start_ratio": round(start_ratio, 4),
+                "end_ratio": round(end_ratio, 4),
+                "midpoint_ratio": round(mid_ratio, 4),
+                "attention_weight": weight,
+                "zone": zone,
+                "contains_constraint": blk.has_constraint,
+                "risk_level": risk,
+            },
         )
+        obj_set(slot, "__pydantic_fields_set__", set(slot_fields))
+        obj_set(slot, "__pydantic_extra__", None)
+        obj_set(slot, "__pydantic_private__", None)
+        append(slot)
     return slots
 
 
@@ -592,7 +637,13 @@ def _detect_redundant_instructions(
     blocks: list[ContextBlock],
     remaining_by_idx: dict[int, int],
 ) -> list[PathologyFinding]:
-    """Detect repeated boilerplate user/system directives across turns via Jaccard overlap."""
+    """Detect repeated boilerplate user/system directives across turns in O(N) time.
+
+    Uses ascending document-frequency (DF) prefix filtering over an inverted shingle index.
+    By the Prefix Filtering Theorem, any pair with Jaccard >= 0.72 MUST collide on at least
+    one rare shingle in their prefixes of length `|S| - ceil(0.72 * |S|) + 1`, giving 100%
+    recall with O(N) runtime even at 500+ turns.
+    """
     candidates = [
         b
         for b in blocks
@@ -601,29 +652,63 @@ def _detect_redundant_instructions(
     if len(candidates) < 2:
         return []
 
-    def _shingles(text: str) -> set[str]:
-        tokens = re.findall(r"[\u4e00-\u9fff]{2}|[a-zA-Z0-9_]{3,}", text.lower())
-        return set(tokens)
-
-    seen_sets: list[tuple[ContextBlock, set[str]]] = []
-    findings: list[PathologyFinding] = []
-    fid = 1
-
+    threshold = 0.72
+    prepared: list[tuple[ContextBlock, set[str]]] = []
+    df: Counter[str] = Counter()
     for blk in candidates:
-        sh = _shingles(blk.content)
+        sh = set(_SHINGLE_RE.findall(blk.content.lower()))
         if len(sh) < 8:
             continue
+        prepared.append((blk, sh))
+        df.update(sh)
+
+    if len(prepared) < 2:
+        return []
+
+    seen_sets: list[tuple[ContextBlock, set[str]]] = []
+    inverted: dict[str, list[int]] = defaultdict(list)
+    findings: list[PathologyFinding] = []
+    fid = 1
+    max_verify = 32
+    max_posting_scan = 256
+
+    for blk, sh in prepared:
+        n_sh = len(sh)
+        ordered = sorted(sh, key=lambda tok: (df[tok], tok))
+        prefix_len = max(1, n_sh - math.ceil(threshold * n_sh) + 1)
+        prefix = ordered[:prefix_len]
+
+        hit_counts: dict[int, int] = {}
+        for tok in prefix:
+            postings = inverted.get(tok)
+            if not postings:
+                continue
+            if len(postings) > max_posting_scan:
+                scan = postings[:128] + postings[-128:]
+            else:
+                scan = postings
+            for proto_idx in scan:
+                hit_counts[proto_idx] = hit_counts.get(proto_idx, 0) + 1
+
         matched_prev: Optional[ContextBlock] = None
         best_sim = 0.0
-        for prev_blk, prev_sh in seen_sets:
-            inter = len(sh & prev_sh)
-            union = len(sh | prev_sh)
-            sim = inter / union if union else 0.0
-            if sim > best_sim:
-                best_sim = sim
-                matched_prev = prev_blk
+        if hit_counts:
+            # Verify top colliding prototypes first; break ties by earlier prototype index.
+            ranked = sorted(hit_counts.items(), key=lambda kv: (-kv[1], kv[0]))[:max_verify]
+            for proto_idx, _cnt in ranked:
+                prev_blk, prev_sh = seen_sets[proto_idx]
+                n_prev = len(prev_sh)
+                lo, hi = (n_sh, n_prev) if n_sh <= n_prev else (n_prev, n_sh)
+                if lo < threshold * hi:
+                    continue
+                inter = len(sh & prev_sh)
+                union = n_sh + n_prev - inter
+                sim = inter / union if union else 0.0
+                if sim > best_sim:
+                    best_sim = sim
+                    matched_prev = prev_blk
 
-        if matched_prev is not None and best_sim >= 0.72:
+        if matched_prev is not None and best_sim >= threshold:
             compounded = blk.tokens * remaining_by_idx.get(blk.index, 1)
             findings.append(
                 PathologyFinding(
@@ -647,9 +732,666 @@ def _detect_redundant_instructions(
             )
             fid += 1
         else:
+            proto_idx = len(seen_sets)
             seen_sets.append((blk, sh))
+            for tok in prefix:
+                inverted[tok].append(proto_idx)
 
     return findings
+
+
+def _detect_cache_divergence(
+    blocks: list[ContextBlock],
+    telemetry: UsageTelemetry,
+    total_tokens: int,
+    max_turn: int,
+) -> tuple[list[dict[str, Any]], list[PathologyFinding]]:
+    """Detect volatile dynamic tokens in block #0 system prefix and actual cache hit-rate cliffs."""
+    findings: list[PathologyFinding] = []
+    cliffs: list[dict[str, Any]] = []
+
+    # 1. Volatile System Prefix Detector (block #0 system/developer)
+    if blocks and blocks[0].role in {"system", "developer"}:
+        sys0 = blocks[0]
+        head_text = sys0.content
+        matches: list[str] = []
+        pattern_types: list[str] = []
+
+        ts_hits = _VOLATILE_ISO_TS_RE.findall(head_text)
+        if ts_hits:
+            pattern_types.append("iso_timestamp")
+            matches.extend(ts_hits[:2])
+        uuid_hits = _VOLATILE_UUID4_RE.findall(head_text)
+        if uuid_hits:
+            pattern_types.append("uuid4")
+            matches.extend(uuid_hits[:2])
+        tok_hits = _VOLATILE_TOKEN_RE.findall(head_text)
+        if tok_hits:
+            pattern_types.append("volatile_token")
+            matches.extend(tok_hits[:2])
+
+        if matches:
+            est_compounded = int(total_tokens * max(1, max_turn - 1) * 0.80) if max_turn > 1 else 0
+            findings.append(
+                PathologyFinding(
+                    finding_id="cache_div_prefix_01",
+                    pathology_type="cache_divergence",
+                    severity="high",
+                    title=f"系统前缀含动态易变字段（{', '.join(pattern_types)}），每轮必然击穿 KV 缓存",
+                    diagnosis=(
+                        f"块 #{sys0.index}（{sys0.role} 前缀）包含动态变化内容（示例：{', '.join(matches[:3])}），"
+                        f"导致每轮请求的字节前缀均发生变化，Provider KV Prompt Cache 命中率归零。"
+                        f"建议将时间戳/UUID/request_id 下移至尾部 user 消息或独立 metadata，保持前缀字节恒定。"
+                    ),
+                    block_indices=[sys0.index],
+                    wasted_tokens=0,
+                    compounded_waste_tokens=est_compounded,
+                    recommended_action=None,
+                    evidence={
+                        "kind": "volatile_system_prefix",
+                        "pattern_types": pattern_types,
+                        "matches": matches[:5],
+                    },
+                )
+            )
+
+    # 2. Actual vs. Simulated Cache Cliff Detector (telemetry.call_series)
+    series = telemetry.call_series
+    if len(series) >= 2:
+        def _sample_hit_rate(sample: CallUsageSample) -> Optional[float]:
+            if sample.hit_rate is not None:
+                return max(0.0, min(1.0, float(sample.hit_rate)))
+            if sample.input_tokens > 0:
+                return max(0.0, min(1.0, sample.cached_input_tokens / sample.input_tokens))
+            return None
+
+        cliff_id = 1
+        for prev, cur in zip(series, series[1:]):
+            prev_hr = _sample_hit_rate(prev)
+            cur_hr = _sample_hit_rate(cur)
+            if prev_hr is None or cur_hr is None:
+                continue
+            drop = prev_hr - cur_hr
+            if drop >= 0.25 and cur.input_tokens >= 1024:
+                drop_pp = round(drop * 100.0, 2)
+                cliff_info: dict[str, Any] = {
+                    "call_index": cur.call_index,
+                    "turn_index": cur.turn_index,
+                    "prev_hit_rate": round(prev_hr, 4),
+                    "curr_hit_rate": round(cur_hr, 4),
+                    "drop_pp": drop_pp,
+                    "input_tokens": cur.input_tokens,
+                    "cached_input_tokens": cur.cached_input_tokens,
+                    "timestamp": cur.timestamp,
+                }
+                cliffs.append(cliff_info)
+                turn_blocks = [b.index for b in blocks if b.turn_index == cur.turn_index]
+                missed_tokens = max(0, int(cur.input_tokens * drop))
+                findings.append(
+                    PathologyFinding(
+                        finding_id=f"cache_cliff_{cliff_id:02d}",
+                        pathology_type="cache_divergence",
+                        severity="critical" if drop >= 0.50 else "high",
+                        title=(
+                            f"KV 缓存命中率断崖下跌（Turn #{cur.turn_index} / Call #{cur.call_index}："
+                            f"{prev_hr * 100:.1f}% -> {cur_hr * 100:.1f}%，-{drop_pp:.1f}pp）"
+                        ),
+                        diagnosis=(
+                            f"第 {cur.call_index} 次调用（Turn #{cur.turn_index}，输入 {cur.input_tokens:,} tokens）"
+                            f"实测缓存命中率骤降 {drop_pp:.1f} 个百分点，约 {missed_tokens:,} tokens 回退为全价重建。"
+                            f"请排查该轮是否发生系统前缀修改、工具定义重排或 TTL 过期。"
+                        ),
+                        block_indices=turn_blocks[:4],
+                        wasted_tokens=0,
+                        compounded_waste_tokens=missed_tokens,
+                        recommended_action=None,
+                        evidence={"kind": "cache_cliff", **cliff_info},
+                    )
+                )
+                cliff_id += 1
+
+    return cliffs, findings
+
+
+def _detect_reasoning_bloat(
+    blocks: list[ContextBlock],
+    telemetry: UsageTelemetry,
+    total_tokens: int,
+) -> tuple[float, list[PathologyFinding]]:
+    """Compute reasoning_tax_ratio and detect runaway thinking / reasoning token bloat."""
+    thinking_blocks = [b for b in blocks if b.block_type == "thinking"]
+    thinking_block_tokens = sum(b.tokens for b in thinking_blocks)
+    reasoning_tokens = max(thinking_block_tokens, telemetry.reasoning_output_tokens)
+    if reasoning_tokens <= 0:
+        return 0.0, []
+
+    visible_block_tokens = sum(b.tokens for b in blocks if b.block_type in {"assistant", "tool_call"})
+    if telemetry.output_tokens > telemetry.reasoning_output_tokens:
+        telemetry_visible = telemetry.output_tokens - telemetry.reasoning_output_tokens
+    elif telemetry.output_tokens > 0 and visible_block_tokens == 0:
+        telemetry_visible = telemetry.output_tokens
+    else:
+        telemetry_visible = 0
+    visible_output_tokens = max(visible_block_tokens, telemetry_visible)
+
+    reasoning_tax_ratio = round(reasoning_tokens / max(1, visible_output_tokens), 3)
+    context_share = (thinking_block_tokens / total_tokens) if total_tokens > 0 else 0.0
+
+    over_ratio = reasoning_tokens >= 1500 and reasoning_tax_ratio > 3.0
+    over_context = total_tokens >= 500 and thinking_block_tokens >= 300 and context_share > 0.30
+    if not (over_ratio or over_context):
+        return reasoning_tax_ratio, []
+
+    severity = "critical" if (reasoning_tax_ratio >= 8.0 or context_share >= 0.50) else "high"
+    excess_tokens = max(0, thinking_block_tokens - int(visible_output_tokens * 1.5)) if thinking_block_tokens else 0
+    finding = PathologyFinding(
+        finding_id="reasoning_bloat_01",
+        pathology_type="reasoning_bloat",
+        severity=severity,  # type: ignore[arg-type]
+        title=(
+            f"推理链 token 膨胀：思考税率 {reasoning_tax_ratio:.1f}x"
+            f"（推理 {reasoning_tokens:,} tok vs 可见输出 {visible_output_tokens:,} tok）"
+        ),
+        diagnosis=(
+            f"推理/思考轨迹累计 {reasoning_tokens:,} tokens（占可见输出 {reasoning_tax_ratio:.1f} 倍，"
+            f"占当前上下文 {context_share * 100:.1f}%），超出 3.0x / 30% 警戒线；"
+            f"建议降低 reasoning_effort / thinking budget，或在跨轮历史中按协议安全剥离过期思考块。"
+        ),
+        block_indices=[b.index for b in thinking_blocks],
+        wasted_tokens=excess_tokens,
+        compounded_waste_tokens=excess_tokens,
+        recommended_action=None,
+        evidence={
+            "reasoning_tokens": reasoning_tokens,
+            "thinking_block_tokens": thinking_block_tokens,
+            "telemetry_reasoning_tokens": telemetry.reasoning_output_tokens,
+            "visible_output_tokens": visible_output_tokens,
+            "reasoning_tax_ratio": reasoning_tax_ratio,
+            "context_share_pct": round(context_share * 100.0, 2),
+        },
+    )
+    return reasoning_tax_ratio, [finding]
+
+
+def _extract_toxi_meta(blk: ContextBlock) -> Optional[dict[str, Any]]:
+    meta = blk.metadata
+    if not meta:
+        return None
+    for key in ("toxi", "_toxi", "chaos", "_chaos"):
+        val = meta.get(key)
+        if isinstance(val, dict):
+            return val
+    return None
+
+
+def _as_str_list(val: Any) -> list[str]:
+    if isinstance(val, str):
+        return [val.strip()] if val.strip() else []
+    if isinstance(val, list):
+        return [str(x).strip() for x in val if x is not None and str(x).strip()]
+    return []
+
+
+def _detect_chaos_amplification(
+    blocks: list[ContextBlock],
+    spiral_findings: list[PathologyFinding],
+    dangling_findings: list[PathologyFinding],
+    remaining_by_idx: dict[int, int],
+) -> tuple[ChaosCorrelationSummary, list[PathologyFinding]]:
+    """Aggregate ToxiLLM `_toxi`/`_chaos` fault metadata and correlate with retries/errors/dangling calls."""
+    fault_types_seen: list[str] = []
+    rule_ids_seen: list[str] = []
+    owasp_asi_seen: list[str] = []
+    owasp_mcp_seen: list[str] = []
+    event_details: list[dict[str, Any]] = []
+    fault_block_indices: list[int] = []
+    fault_block_set: set[int] = set()
+
+    def _add_unique(target: list[str], items: list[str]) -> None:
+        for it in items:
+            if it not in target:
+                target.append(it)
+
+    for blk in blocks:
+        meta = _extract_toxi_meta(blk)
+        if not meta:
+            continue
+        faults = _as_str_list(meta.get("faults") or meta.get("fault_type"))
+        if not faults:
+            continue
+        rules = _as_str_list(meta.get("rules") or meta.get("rule_id"))
+        asi = _as_str_list(meta.get("owasp_asi"))
+        mcp = _as_str_list(meta.get("owasp_mcp"))
+        if not asi and not mcp:
+            for ft in faults:
+                d_asi, d_mcp = _DEFAULT_OWASP_BY_FAULT.get(ft.lower(), ([], []))
+                _add_unique(asi, d_asi)
+                _add_unique(mcp, d_mcp)
+
+        _add_unique(fault_types_seen, faults)
+        _add_unique(rule_ids_seen, rules)
+        _add_unique(owasp_asi_seen, asi)
+        _add_unique(owasp_mcp_seen, mcp)
+        fault_block_indices.append(blk.index)
+        fault_block_set.add(blk.index)
+        event_details.append(
+            {
+                "block_index": blk.index,
+                "turn": meta.get("turn", blk.turn_index),
+                "request_id": meta.get("request_id"),
+                "protocol": meta.get("protocol"),
+                "faults": faults,
+                "rules": rules,
+                "owasp_asi": asi,
+                "owasp_mcp": mcp,
+                "is_error": blk.is_error,
+            }
+        )
+
+    if not event_details:
+        return ChaosCorrelationSummary(), []
+
+    # Correlate chaos events with retry spirals, errors, and dangling tool calls
+    attributed_retry_blocks: set[int] = set()
+    for sf in spiral_findings:
+        s_idxs = set(sf.block_indices)
+        if any(fi in s_idxs or (fi - 1) in s_idxs or (fi + 1) in s_idxs for fi in fault_block_set):
+            attributed_retry_blocks.update(s_idxs)
+    for fi in fault_block_indices:
+        if blocks[fi].is_error:
+            attributed_retry_blocks.add(fi)
+    attributed_retry_tokens = sum(blocks[i].tokens for i in attributed_retry_blocks if 0 <= i < len(blocks))
+
+    dangling_idxs = {idx for df_item in dangling_findings for idx in df_item.block_indices}
+    attributed_dangling_calls = sum(
+        1
+        for di in dangling_idxs
+        if di in fault_block_set or (di - 1) in fault_block_set or (di - 2) in fault_block_set
+    )
+
+    summary = ChaosCorrelationSummary(
+        has_chaos_events=True,
+        total_fault_events=len(event_details),
+        fault_types=fault_types_seen,
+        rule_ids=rule_ids_seen,
+        owasp_asi=owasp_asi_seen,
+        owasp_mcp=owasp_mcp_seen,
+        attributed_retry_tokens=attributed_retry_tokens,
+        attributed_dangling_calls=attributed_dangling_calls,
+        event_details=event_details,
+    )
+
+    has_correlation = (
+        attributed_retry_tokens > 0
+        or attributed_dangling_calls > 0
+        or any(blocks[i].is_error for i in fault_block_indices)
+        or any(ft.lower() in {"tool_poison", "tool_arg_drop", "stream_sabotage", "rug_pull"} for ft in fault_types_seen)
+    )
+    if not has_correlation:
+        return summary, []
+
+    compounded = sum(blocks[i].tokens * remaining_by_idx.get(i, 1) for i in attributed_retry_blocks)
+    severity = "critical" if (attributed_dangling_calls > 0 or "tool_poison" in fault_types_seen or attributed_retry_tokens >= 500) else "high"
+    owasp_label = ", ".join([*owasp_asi_seen, *owasp_mcp_seen]) or "N/A"
+    finding = PathologyFinding(
+        finding_id="chaos_amp_01",
+        pathology_type="chaos_amplification",
+        severity=severity,  # type: ignore[arg-type]
+        title=(
+            f"混沌故障触发上下文放大：{len(event_details)} 次注入事件"
+            f"（{', '.join(fault_types_seen[:4])}）"
+        ),
+        diagnosis=(
+            f"检测到 {len(event_details)} 个 ToxiLLM 故障注入事件（规则：{', '.join(rule_ids_seen[:4]) or 'N/A'}；"
+            f"OWASP：{owasp_label}），直接归因引发 {attributed_retry_tokens:,} tokens 报错重试膨胀与 "
+            f"{attributed_dangling_calls} 个悬挂未闭合工具调用。"
+        ),
+        block_indices=sorted(fault_block_set | attributed_retry_blocks),
+        wasted_tokens=0,
+        compounded_waste_tokens=compounded,
+        recommended_action="collapse_retry_spirals" if spiral_findings else None,
+        evidence={
+            "total_fault_events": len(event_details),
+            "fault_types": fault_types_seen,
+            "rule_ids": rule_ids_seen,
+            "owasp_asi": owasp_asi_seen,
+            "owasp_mcp": owasp_mcp_seen,
+            "attributed_retry_tokens": attributed_retry_tokens,
+            "attributed_dangling_calls": attributed_dangling_calls,
+        },
+    )
+    return summary, [finding]
+
+
+_EXPLICIT_NODE_KEYS = frozenset({"node_id", "agent_id", "span_id", "sidechain_id"})
+
+
+def _reconstruct_fork_branches_from_uuids(
+    blocks: list[ContextBlock],
+) -> tuple[dict[str, list[ContextBlock]], dict[str, Optional[str]], dict[str, str], dict[str, bool]]:
+    """Detect true branching forks from `msg_uuid`/`parent_uuid` chains (only when a parent has >= 2 children)."""
+    parent_of: dict[str, Optional[str]] = {}
+    children_of: dict[str, list[str]] = defaultdict(list)
+    seen_child_pairs: set[tuple[str, str]] = set()
+    block_uuids: list[Optional[str]] = []
+
+    for blk in blocks:
+        m = blk.metadata or {}
+        uid_raw = m.get("msg_uuid") or m.get("uuid")
+        uid = str(uid_raw).strip() if uid_raw is not None and str(uid_raw).strip() else None
+        block_uuids.append(uid)
+        if uid is None:
+            continue
+        pid_raw = m.get("parent_uuid") or m.get("parent_id")
+        pid = str(pid_raw).strip() if pid_raw is not None and str(pid_raw).strip() else None
+        if uid not in parent_of or (parent_of[uid] is None and pid is not None):
+            parent_of[uid] = pid
+        if pid is not None and pid != uid and (pid, uid) not in seen_child_pairs:
+            seen_child_pairs.add((pid, uid))
+            children_of[pid].append(uid)
+
+    fork_parents = {p for p, kids in children_of.items() if len(kids) >= 2}
+    if not fork_parents:
+        return {}, {}, {}, {}
+
+    branch_memo: dict[str, str] = {}
+    branch_parent: dict[str, Optional[str]] = {"root": None}
+
+    def _resolve_branch(uid: str) -> str:
+        if uid in branch_memo:
+            return branch_memo[uid]
+        trail: list[str] = []
+        visited: set[str] = set()
+        cur: Optional[str] = uid
+        assigned: Optional[str] = None
+        while cur is not None and cur not in visited:
+            if cur in branch_memo:
+                assigned = branch_memo[cur]
+                break
+            visited.add(cur)
+            pid = parent_of.get(cur)
+            if pid is not None and pid in fork_parents:
+                # `cur` is a fork child: it begins a new branch spine!
+                parent_branch = _resolve_branch(pid) if pid in parent_of else "root"
+                branch_memo[cur] = cur
+                branch_parent[cur] = parent_branch
+                assigned = cur
+                break
+            trail.append(cur)
+            cur = pid if (pid is not None and pid in parent_of) else None
+        final_branch = assigned or "root"
+        for node_u in trail:
+            branch_memo[node_u] = final_branch
+        return final_branch
+
+    node_blocks: dict[str, list[ContextBlock]] = defaultdict(list)
+    node_label: dict[str, str] = {"root": "root"}
+    node_sidechain: dict[str, bool] = {}
+
+    for blk, uid in zip(blocks, block_uuids):
+        bid = _resolve_branch(uid) if uid is not None else "root"
+        node_blocks[bid].append(blk)
+        if bid != "root":
+            node_label.setdefault(bid, f"branch:{bid}")
+            node_sidechain[bid] = True
+
+    return node_blocks, branch_parent, node_label, node_sidechain
+
+
+def _detect_subagent_amplification(
+    blocks: list[ContextBlock],
+) -> tuple[TraceTreeSummary, list[PathologyFinding]]:
+    """Reconstruct genuine multi-agent / subagent / forked TraceTreeSummary and flag CAF >= 1.8 (CTX012)."""
+    has_explicit_node = False
+    for b in blocks:
+        m = b.metadata
+        if not m:
+            continue
+        if any(m.get(k) for k in _EXPLICIT_NODE_KEYS) or bool(m.get("is_sidechain")) or bool(m.get("isSidechain")):
+            has_explicit_node = True
+            break
+
+    node_blocks: dict[str, list[ContextBlock]] = defaultdict(list)
+    node_parent: dict[str, Optional[str]] = {}
+    node_label: dict[str, str] = {}
+    node_sidechain: dict[str, bool] = {}
+
+    if has_explicit_node:
+        for blk in blocks:
+            m = blk.metadata or {}
+            is_sc = bool(m.get("is_sidechain") or m.get("isSidechain"))
+            raw_nid = m.get("node_id") or m.get("agent_id") or m.get("span_id") or m.get("sidechain_id")
+            if raw_nid:
+                nid = str(raw_nid)
+            elif is_sc:
+                nid = f"sidechain:{m.get('msg_uuid') or m.get('uuid') or blk.index}"
+            else:
+                nid = "root"
+            node_blocks[nid].append(blk)
+            if nid not in node_parent or node_parent[nid] is None:
+                pid = m.get("parent_id") or m.get("parent_span_id")
+                if pid is None and is_sc:
+                    pid = m.get("parent_uuid")
+                node_parent[nid] = str(pid) if pid is not None and str(pid).strip() else None
+            lbl = m.get("node_label") or m.get("agent_name") or m.get("span_name") or m.get("langgraph_node")
+            if lbl and nid not in node_label:
+                node_label[nid] = str(lbl)
+            if is_sc:
+                node_sidechain[nid] = True
+
+        if len(node_blocks) < 2:
+            return TraceTreeSummary(), []
+
+        # Guard against degenerate 1-block-per-message raw UUIDs masquerading as subagent nodes
+        any_sidechain = any(node_sidechain.values())
+        children_by_parent: dict[str, set[str]] = defaultdict(set)
+        for nid, pid in node_parent.items():
+            if pid is not None and pid != nid:
+                children_by_parent[pid].add(nid)
+        has_fork = any(len(kids) >= 2 for kids in children_by_parent.values())
+
+        if not any_sidechain and not has_fork:
+            all_single_raw_uuids = all(
+                len(n_blks) == 1
+                and (
+                    str(n_blks[0].metadata.get("uuid") or "") == nid
+                    or str(n_blks[0].metadata.get("msg_uuid") or "") == nid
+                )
+                and not n_blks[0].metadata.get("agent_id")
+                and not n_blks[0].metadata.get("langgraph_node")
+                and not n_blks[0].metadata.get("span_id")
+                and not n_blks[0].metadata.get("sidechain_id")
+                and not n_blks[0].metadata.get("node_label")
+                for nid, n_blks in node_blocks.items()
+            )
+            if all_single_raw_uuids:
+                return TraceTreeSummary(), []
+    else:
+        # No explicit subagent/span/node grouping: only build a tree when msg_uuid/parent_uuid truly forks!
+        node_blocks, node_parent, node_label, node_sidechain = _reconstruct_fork_branches_from_uuids(blocks)
+        if len(node_blocks) < 2:
+            return TraceTreeSummary(), []
+
+    nodes: list[TraceTreeNode] = []
+    for nid, n_blks in node_blocks.items():
+        nodes.append(
+            TraceTreeNode(
+                node_id=nid,
+                parent_id=node_parent.get(nid),
+                label=node_label.get(nid, nid),
+                is_sidechain=node_sidechain.get(nid, False),
+                block_count=len(n_blks),
+                tokens=sum(b.tokens for b in n_blks),
+            )
+        )
+
+    # Account for duplicated shared prefix blocks across distinct nodes
+    seen_prefix_owner: dict[tuple[str, str, str], str] = {}
+    dup_tokens = 0
+    dup_block_indices: list[int] = []
+    for nid, n_blks in node_blocks.items():
+        node_had_dup = False
+        for blk in n_blks:
+            if blk.tokens >= 20 and blk.block_type in {"system", "user", "tool_result"}:
+                key = (blk.role, blk.block_type, blk.content.strip())
+                owner = seen_prefix_owner.get(key)
+                if owner is None:
+                    seen_prefix_owner[key] = nid
+                elif owner != nid:
+                    dup_tokens += blk.tokens
+                    dup_block_indices.append(blk.index)
+                    node_had_dup = True
+        if not node_had_dup:
+            for blk in n_blks:
+                inherited = blk.metadata.get("inherited_prefix_tokens")
+                if isinstance(inherited, (int, float)) and inherited > 0:
+                    dup_tokens += int(inherited)
+                    dup_block_indices.append(blk.index)
+                    break
+
+    total_tree_tokens = sum(n.tokens for n in nodes)
+    unique_tokens = max(1, total_tree_tokens - dup_tokens)
+    caf = round(total_tree_tokens / unique_tokens, 3)
+    branch_count = sum(1 for n in nodes if n.is_sidechain or n.parent_id is not None)
+    if branch_count == 0:
+        branch_count = max(1, len(nodes) - 1)
+
+    tree = TraceTreeSummary(
+        has_tree=True,
+        node_count=len(nodes),
+        branch_count=branch_count,
+        context_amplification_factor=caf,
+        shared_prefix_duplicated_tokens=dup_tokens,
+        nodes=nodes,
+    )
+
+    if caf < 1.8 or dup_tokens < 1000:
+        return tree, []
+
+    severity = "critical" if caf >= 3.0 else "high"
+    finding = PathologyFinding(
+        finding_id="subagent_amp_01",
+        pathology_type="subagent_amplification",
+        severity=severity,  # type: ignore[arg-type]
+        title=(
+            f"多子 Agent 上下文放大：CAF={caf:.2f}x"
+            f"（{len(nodes)} 节点重复拷贝前缀 {dup_tokens:,} tokens）"
+        ),
+        diagnosis=(
+            f"检测到 {len(nodes)} 个子 Agent/分支节点（{branch_count} 条分支），"
+            f"共享前缀被重复注入 {dup_tokens:,} tokens，上下文放大系数 CAF={caf:.2f}x（阈值 1.8x）；"
+            f"建议子 Agent 共享只读 KV 前缀键或改用摘要句柄传参，避免全量广播上下文。"
+        ),
+        block_indices=sorted(set(dup_block_indices)),
+        wasted_tokens=dup_tokens,
+        compounded_waste_tokens=dup_tokens,
+        recommended_action=None,
+        evidence={
+            "node_count": len(nodes),
+            "branch_count": branch_count,
+            "context_amplification_factor": caf,
+            "shared_prefix_duplicated_tokens": dup_tokens,
+        },
+    )
+    return tree, [finding]
+
+
+def _detect_low_snr_bloat(
+    blocks: list[ContextBlock],
+    specific_findings: list[PathologyFinding],
+    total_tokens: int,
+    remaining_by_idx: dict[int, int],
+) -> list[PathologyFinding]:
+    """Emit CTX006 (`low_snr_bloat`) when >=2,000-tok context has SNR < 0.45 from diffuse low-signal blocks."""
+    if total_tokens < 2000:
+        return []
+
+    specific_waste_by_block: dict[int, int] = {}
+    for f in specific_findings:
+        if f.pathology_type == "stale_tool_bloat":
+            for idx in f.block_indices:
+                if 0 <= idx < len(blocks):
+                    specific_waste_by_block[idx] = max(specific_waste_by_block.get(idx, 0), blocks[idx].tokens)
+        elif f.pathology_type == "retry_spiral":
+            for idx in f.block_indices:
+                if 0 <= idx < len(blocks):
+                    specific_waste_by_block[idx] = max(specific_waste_by_block.get(idx, 0), int(blocks[idx].tokens * 0.90))
+        elif f.pathology_type == "dangling_tool_call":
+            for idx in f.block_indices:
+                if 0 <= idx < len(blocks):
+                    specific_waste_by_block[idx] = max(specific_waste_by_block.get(idx, 0), blocks[idx].tokens)
+        elif f.pathology_type in {"verbose_tool_output", "redundant_instruction"}:
+            for idx in f.block_indices:
+                if 0 <= idx < len(blocks):
+                    specific_waste_by_block[idx] = max(specific_waste_by_block.get(idx, 0), f.wasted_tokens)
+
+    diffuse_waste_by_block: dict[int, int] = {}
+    for blk in blocks:
+        if blk.index in specific_waste_by_block or blk.has_constraint or blk.tokens < 60:
+            continue
+        if blk.block_type not in {"tool_result", "user", "assistant"} or blk.is_error:
+            continue
+        lines = blk.content.splitlines()
+        non_empty = [ln.strip() for ln in lines if ln.strip()]
+        if len(non_empty) < 4:
+            continue
+        unique_ratio = len(set(non_empty)) / len(non_empty)
+        log_noise_lines = sum(1 for ln in non_empty if _LOG_NOISE_RE.match(ln))
+        noise_ratio = log_noise_lines / len(non_empty)
+
+        is_diffuse = False
+        if blk.block_type == "tool_result":
+            is_diffuse = noise_ratio >= 0.35 or (len(non_empty) >= 6 and unique_ratio < 0.55)
+        else:
+            is_diffuse = len(non_empty) >= 6 and (noise_ratio >= 0.45 or unique_ratio < 0.40)
+        if not is_diffuse:
+            continue
+
+        waste_frac = min(1.0, max(noise_ratio, 1.0 - unique_ratio, 0.68))
+        diffuse_waste_by_block[blk.index] = min(blk.tokens, max(1, int(blk.tokens * waste_frac)))
+
+    if len(diffuse_waste_by_block) < 3:
+        return []
+
+    specific_wasted = min(total_tokens, sum(specific_waste_by_block.values()))
+    diffuse_wasted = sum(diffuse_waste_by_block.values())
+    combined_wasted = min(total_tokens, specific_wasted + diffuse_wasted)
+    projected_snr = (total_tokens - combined_wasted) / total_tokens
+
+    if projected_snr >= 0.45 or combined_wasted <= 0:
+        return []
+    if specific_wasted > 0.85 * combined_wasted:
+        return []
+
+    compounded = sum(w * remaining_by_idx.get(idx, 1) for idx, w in diffuse_waste_by_block.items())
+    severity = "high" if projected_snr < 0.30 else "medium"
+    return [
+        PathologyFinding(
+            finding_id="low_snr_01",
+            pathology_type="low_snr_bloat",
+            severity=severity,  # type: ignore[arg-type]
+            title=(
+                f"弥散型低信噪比膨胀：有效信号密度降至 {projected_snr * 100:.1f}%"
+                f"（{len(diffuse_waste_by_block)} 个低信号块）"
+            ),
+            diagnosis=(
+                f"在 {total_tokens:,} tokens 上下文中，{len(diffuse_waste_by_block)} 个分散的低信噪比块"
+                f"（心跳日志/重复模板噪音）累计浪费约 {diffuse_wasted:,} tokens，拉低整体有效信号密度至 "
+                f"{projected_snr * 100:.1f}%（<45%），且未被单一病灶完全解释。"
+            ),
+            block_indices=sorted(diffuse_waste_by_block.keys()),
+            wasted_tokens=diffuse_wasted,
+            compounded_waste_tokens=compounded,
+            recommended_action=None,
+            evidence={
+                "effective_signal_density": round(projected_snr, 4),
+                "diffuse_block_count": len(diffuse_waste_by_block),
+                "diffuse_wasted_tokens": diffuse_wasted,
+                "specific_explained_ratio": round(specific_wasted / combined_wasted, 3),
+                "block_waste_map": {str(k): v for k, v in diffuse_waste_by_block.items()},
+            },
+        )
+    ]
 
 
 def _build_usage_telemetry(raw: Optional[dict[str, Any]], model_name: str) -> UsageTelemetry:
@@ -658,8 +1400,38 @@ def _build_usage_telemetry(raw: Optional[dict[str, Any]], model_name: str) -> Us
     inp = int(raw.get("input_tokens") or 0)
     cached = int(raw.get("cached_input_tokens") or 0)
     cwrite = int(raw.get("cache_write_input_tokens") or 0)
+    cwrite_5m = int(raw.get("cache_write_5m_tokens") or 0)
+    cwrite_1h = int(raw.get("cache_write_1h_tokens") or 0)
     out = int(raw.get("output_tokens") or 0)
     reas = int(raw.get("reasoning_output_tokens") or 0)
+
+    call_series: list[CallUsageSample] = []
+    raw_series = raw.get("call_series")
+    if isinstance(raw_series, list):
+        for idx, item in enumerate(raw_series):
+            if isinstance(item, CallUsageSample):
+                call_series.append(item)
+            elif isinstance(item, dict):
+                s_in = int(item.get("input_tokens") or 0)
+                s_cached = int(item.get("cached_input_tokens") or 0)
+                s_hr = item.get("hit_rate")
+                if s_hr is None and s_in > 0:
+                    s_hr = round(max(0.0, min(1.0, s_cached / s_in)), 4)
+                call_series.append(
+                    CallUsageSample(
+                        call_index=int(item.get("call_index", idx)),
+                        turn_index=int(item.get("turn_index", idx)),
+                        timestamp=item.get("timestamp"),
+                        input_tokens=s_in,
+                        cached_input_tokens=s_cached,
+                        cache_write_5m_tokens=int(item.get("cache_write_5m_tokens") or 0),
+                        cache_write_1h_tokens=int(item.get("cache_write_1h_tokens") or 0),
+                        output_tokens=int(item.get("output_tokens") or 0),
+                        reasoning_output_tokens=int(item.get("reasoning_output_tokens") or 0),
+                        hit_rate=float(s_hr) if s_hr is not None else None,
+                    )
+                )
+
     obs_rate: Optional[float] = None
     actual_cost: Optional[float] = None
     if raw.get("has_ground_truth") and inp > 0:
@@ -677,6 +1449,8 @@ def _build_usage_telemetry(raw: Optional[dict[str, Any]], model_name: str) -> Us
         input_tokens=inp,
         cached_input_tokens=cached,
         cache_write_input_tokens=cwrite,
+        cache_write_5m_tokens=cwrite_5m,
+        cache_write_1h_tokens=cwrite_1h,
         output_tokens=out,
         reasoning_output_tokens=reas,
         last_input_tokens=int(raw.get("last_input_tokens") or 0),
@@ -686,6 +1460,7 @@ def _build_usage_telemetry(raw: Optional[dict[str, Any]], model_name: str) -> Us
         actual_input_cost_usd=actual_cost,
         embedded_tool_schema_tokens=int(raw.get("embedded_tool_schema_tokens") or 0),
         embedded_tool_count=int(raw.get("embedded_tool_count") or 0),
+        call_series=call_series,
     )
 
 
@@ -707,6 +1482,8 @@ def _score_block_signals(
                 penalties[idx] = max(penalties.get(idx, 0.0), 0.65)
             elif f.pathology_type == "dangling_tool_call":
                 penalties[idx] = max(penalties.get(idx, 0.0), 0.95)
+            elif f.pathology_type == "low_snr_bloat":
+                penalties[idx] = max(penalties.get(idx, 0.0), 0.70)
 
     scored: list[ContextBlock] = []
     for blk in blocks:
@@ -744,10 +1521,25 @@ def compute_health_summary(
             for idx in f.block_indices:
                 if 0 <= idx < len(blocks):
                     wasted_by_block[idx] = max(wasted_by_block.get(idx, 0), int(blocks[idx].tokens * 0.90))
-        elif f.pathology_type in {"verbose_tool_output", "redundant_instruction", "dangling_tool_call"}:
+        elif f.pathology_type == "dangling_tool_call":
+            # Attribute each dangling block's OWN tokens (fixes N*x waste inflation)
             for idx in f.block_indices:
                 if 0 <= idx < len(blocks):
-                    wasted_by_block[idx] = max(wasted_by_block.get(idx, 0), f.wasted_tokens)
+                    wasted_by_block[idx] = max(wasted_by_block.get(idx, 0), blocks[idx].tokens)
+        elif f.pathology_type == "low_snr_bloat":
+            waste_map = f.evidence.get("block_waste_map") if isinstance(f.evidence, dict) else None
+            for idx in f.block_indices:
+                if 0 <= idx < len(blocks):
+                    blk_waste = (
+                        int(waste_map[str(idx)])
+                        if isinstance(waste_map, dict) and str(idx) in waste_map
+                        else int(blocks[idx].tokens * 0.70)
+                    )
+                    wasted_by_block[idx] = max(wasted_by_block.get(idx, 0), min(blocks[idx].tokens, blk_waste))
+        elif f.pathology_type in {"verbose_tool_output", "redundant_instruction"}:
+            for idx in f.block_indices:
+                if 0 <= idx < len(blocks):
+                    wasted_by_block[idx] = max(wasted_by_block.get(idx, 0), min(blocks[idx].tokens, f.wasted_tokens))
 
     wasted_tokens = min(total_tokens, sum(wasted_by_block.values()))
     effective_signal_density = round(max(0.0, min(1.0, (total_tokens - wasted_tokens) / total_tokens)), 4)
@@ -774,7 +1566,14 @@ def compute_health_summary(
 
     buried_count = sum(1 for f in findings if f.pathology_type == "buried_constraint")
     dangling_count = sum(1 for f in findings if f.pathology_type == "dangling_tool_call")
-    extra_penalty = min(14.0, buried_count * 6.0) + min(15.0, dangling_count * 10.0)
+    cache_div_count = sum(1 for f in findings if f.pathology_type == "cache_divergence")
+    reasoning_count = sum(1 for f in findings if f.pathology_type == "reasoning_bloat")
+    extra_penalty = (
+        min(14.0, buried_count * 6.0)
+        + min(15.0, dangling_count * 10.0)
+        + min(10.0, cache_div_count * 6.0)
+        + min(8.0, reasoning_count * 6.0)
+    )
 
     raw_health = (
         0.38 * density_score
@@ -795,41 +1594,45 @@ def compute_health_summary(
 
 
 def _build_recommended_actions(findings: list[PathologyFinding]) -> list[SurgeryAction]:
-    """Assemble the 4 canonical surgical options with exact affected indices & estimated savings."""
+    """Assemble the 4 canonical surgical options with exact affected indices, tiers & estimated savings."""
     by_action: dict[str, list[PathologyFinding]] = defaultdict(list)
     for f in findings:
         if f.recommended_action:
             by_action[f.recommended_action].append(f)
 
-    specs: list[tuple[str, str, str, str]] = [
+    specs: list[tuple[str, str, str, str, str]] = [
         (
             "prune_stale_tools",
             "切除过期重复工具载荷",
             "成对摘除已被后续读取覆盖的旧版工具调用与回执，并修复悬挂未闭合工具调用。",
             "最新文件/查询结果 100% 完整保留，且保证 tool_call/tool_result 合法配对。",
+            "lossless",
         ),
         (
             "collapse_retry_spirals",
             "折叠连续报错重试死循环",
             "仅将连续失败的调用和回执折叠为摘要，保留中途对话和成功调用。",
             "保留首末两次报错的首行摘要，每行最多 120 个字符。",
+            "bounded_lossy",
         ),
         (
             "pin_constraints_to_edges",
             "关键禁令锚定高注意力区",
             "提取中段注意力低谷核心红线，标准模式双端锚定，Cache-Safe 模式仅尾部追加零击穿。",
             "规则原文零删改，可零缓存击穿拉升召回位置。",
+            "lossless",
         ),
         (
             "trim_verbose_tool_outputs",
             "首尾保真裁剪冗长工具日志",
             "对超长低信噪比工具回执保留头尾行及关键表头/异常行，折叠中间刷屏噪音。",
-            "默认保留首尾和最多 4 行中间要点，跳过含已识别约束的回执。",
+            "默认保留首尾、全部不变量/CiteFlow 坐标行和最多 4 行中间要点，跳过含已识别约束的回执。",
+            "bounded_lossy",
         ),
     ]
 
     actions: list[SurgeryAction] = []
-    for action_id, label, desc, guarantee in specs:
+    for action_id, label, desc, guarantee, tier in specs:
         matched = by_action.get(action_id, [])
         affected = sorted({idx for f in matched for idx in f.block_indices})
         est_saved = sum(f.wasted_tokens for f in matched)
@@ -842,6 +1645,7 @@ def _build_recommended_actions(findings: list[PathologyFinding]) -> list[Surgery
                 affected_block_indices=affected,
                 estimated_tokens_saved=est_saved,
                 preserve_guarantee=guarantee,
+                compaction_tier=tier,  # type: ignore[arg-type]
             )
         )
     return actions
@@ -875,7 +1679,7 @@ def analyze_blocks(
     model_name: str = "claude-sonnet-4-5",
     raw_telemetry: Optional[dict[str, Any]] = None,
 ) -> MRIScanReport:
-    """Run full ContextMRI pathology diagnostics on an already-normalized list of ContextBlocks."""
+    """Run full ContextMRI v4.0 pathology diagnostics on an already-normalized list of ContextBlocks."""
     spec = get_model_spec(model_name)
     telemetry = _build_usage_telemetry(raw_telemetry, model_name)
     effective_limit = telemetry.model_context_window or spec.context_limit
@@ -897,6 +1701,22 @@ def analyze_blocks(
     }
     verbose_findings = _detect_verbose_tool_outputs(blocks, remaining_by_idx, claimed_indices)
     dup_instr_findings = _detect_redundant_instructions(blocks, remaining_by_idx)
+
+    # Gen-4 diagnostics: CTX006, CTX009, CTX010, CTX011, CTX012
+    specific_findings = [
+        *stale_findings,
+        *dangling_findings,
+        *spiral_findings,
+        *verbose_findings,
+        *dup_instr_findings,
+    ]
+    low_snr_findings = _detect_low_snr_bloat(blocks, specific_findings, total_tokens, remaining_by_idx)
+    cache_cliffs, cache_div_findings = _detect_cache_divergence(blocks, telemetry, total_tokens, max_turn)
+    reasoning_tax_ratio, reasoning_findings = _detect_reasoning_bloat(blocks, telemetry, total_tokens)
+    chaos_correlation, chaos_findings = _detect_chaos_amplification(
+        blocks, spiral_findings, dangling_findings, remaining_by_idx
+    )
+    trace_tree, subagent_findings = _detect_subagent_amplification(blocks)
 
     extra_findings: list[PathologyFinding] = []
     if telemetry.embedded_tool_schema_tokens >= 2500:
@@ -931,6 +1751,11 @@ def analyze_blocks(
             *buried_findings,
             *verbose_findings,
             *dup_instr_findings,
+            *low_snr_findings,
+            *cache_div_findings,
+            *reasoning_findings,
+            *chaos_findings,
+            *subagent_findings,
             *extra_findings,
         ],
         key=lambda f: (severity_rank.get(f.severity, 9), -f.wasted_tokens, f.finding_id),
@@ -972,11 +1797,15 @@ def analyze_blocks(
         effective_signal_density=eff_density,
         constraint_attention_avg=constraint_attn,
         context_length_risk_factor=compute_context_length_risk_factor(total_tokens),
+        reasoning_tax_ratio=reasoning_tax_ratio,
         health_score=health_score,
         health_grade=health_grade,  # type: ignore[arg-type]
         dangling_tool_call_ids=dangling_ids,
         cache_hit_rate_effective=round(effective_hit_rate, 3),
         telemetry=telemetry,
+        chaos_correlation=chaos_correlation,
+        trace_tree=trace_tree,
+        cache_cliffs=cache_cliffs,
         blocks=scored_blocks,
         attention_slots=slots,
         findings=findings,

@@ -54,26 +54,40 @@ FORMAT_ALIASES: dict[str, str] = {
 }
 
 
-# Stop at the URI boundary. Finding the next JSON quote would discard inline
-# instructions and could mistake an escaped quote for the end of the string.
+# Stop at the exact URI boundary by scanning forward through valid base64 bytes
+# (`A-Za-z0-9+/=`). Never skip over intermediate spans or jump to a quote/tail probe,
+# so trailing instructions/JSON after >64 KiB images are always preserved verbatim.
 _MIME_SUBTYPE_BYTES = frozenset(b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.+-")
 _MIME_SUBTYPE_CHARS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.+-")
 _B64_BYTES = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/="
-_B64_STR_DELETE_MAP = {ord(c): None for c in "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/="}
-_NON_B64_BYTES_RE = re.compile(rb"[^A-Za-z0-9+/=]")
-_NON_B64_STR_RE = re.compile(r"[^A-Za-z0-9+/=]")
-_EXACT_SCAN_THRESHOLD = 65536
-_TAIL_PROBE_INITIAL = 4096
-_TAIL_PROBE_MAX = 65536
+_SCAN_CHUNK_INITIAL = 4096
+_SCAN_CHUNK_MAX = 524288
+
+_CONVERSATION_KEYS = frozenset(
+    {
+        "role",
+        "messages",
+        "message",
+        "input",
+        "contents",
+        "parts",
+        "candidates",
+        "spans",
+        "resourceSpans",
+        "observations",
+        "channel_values",
+        "payload",
+    }
+)
 
 
 def _strip_b64_data_uris_bytes(raw_bytes: bytes, *, _first_idx: int = -1) -> bytes:
     """Strip inline `data:image/<subtype>;base64,<>=64 b64 bytes>` payloads without swallowing trailing text.
 
-    Uses monotonic single-byte `bytes.find` (C `memchr`) cursors for structural delimiters
-    (`"`, `\\`, `:`) so multi-image lines remain strictly O(N), exact regex scanning for
-    spans <= 64 KiB, and exponential tail rollback for immediate non-escaped trailing text
-    (e.g. Markdown `)`, CJK characters, or prose) on multi-megabyte payloads.
+    Scans forward linearly from `base64,` in cache-friendly chunks (4 KiB -> 512 KiB) using C-speed
+    `bytes.translate(None, _B64_BYTES)` + `bytes.find` (`memchr`) to stop at the exact first
+    non-base64 byte (`"`, whitespace, newline, `\\`, `}`, `]`, CJK UTF-8 >= 0x80, etc.).
+    Strictly O(N) total work and bounded transient memory even on 200 MB traces.
     """
     marker = b"data:image/"
     idx = _first_idx if _first_idx >= 0 else raw_bytes.find(marker)
@@ -83,13 +97,6 @@ def _strip_b64_data_uris_bytes(raw_bytes: bytes, *, _first_idx: int = -1) -> byt
     n = len(raw_bytes)
     out = bytearray()
     pos = 0
-
-    # Monotonic single-byte memchr cursors: (hit, scanned_to) invariants guarantee O(N) total scan.
-    q_hit = -1
-    bs_hit = -1
-    bs_scan = 0
-    col_hit = -1
-    col_scan = 0
 
     while idx >= 0:
         subtype_start = idx + 11
@@ -101,75 +108,20 @@ def _strip_b64_data_uris_bytes(raw_bytes: bytes, *, _first_idx: int = -1) -> byt
             continue
 
         start = b64_pos + 8
-
-        # 1. Next quote '"' (or raw newline if unquoted)
-        if q_hit < start:
-            q_hit = raw_bytes.find(b'"', start)
-            if q_hit < 0:
-                q_hit = n
-        end = q_hit
-        if end == n:
-            nl = raw_bytes.find(b"\n", start, end)
-            if nl >= 0:
-                end = nl
-
-        # 2. Next backslash '\' (stops at JSON escapes: \n, \r, \t, \", \\, \uXXXX)
-        if end - start >= 64:
-            if bs_hit >= start:
-                if bs_hit < end:
-                    end = bs_hit
-            else:
-                sf = start if start > bs_scan else bs_scan
-                if sf < end:
-                    found = raw_bytes.find(b"\\", sf, end)
-                    if found >= 0:
-                        bs_hit = found
-                        bs_scan = found + 1
-                        end = found
-                    else:
-                        bs_hit = -1
-                        bs_scan = end
-
-        # 3. Next colon ':' (stops before any subsequent data:image/ or URI/JSON key)
-        if end - start >= 64:
-            if col_hit >= start:
-                if col_hit < end:
-                    end = col_hit
-            else:
-                sf = start if start > col_scan else col_scan
-                if sf < end:
-                    found = raw_bytes.find(b":", sf, end)
-                    if found >= 0:
-                        col_hit = found
-                        col_scan = found + 1
-                        end = found
-                    else:
-                        col_hit = -1
-                        col_scan = end
-
-        span = end - start
-        if span >= 64:
-            if span <= _EXACT_SCAN_THRESHOLD:
-                m = _NON_B64_BYTES_RE.search(raw_bytes, start, end)
-                if m is not None:
-                    end = m.start()
-            else:
-                # Exact tail verification + exponential rollback for non-escaped trailing text
-                win = _TAIL_PROBE_INITIAL
-                probe_end = end
-                bad_start = -1
-                while probe_end > start:
-                    probe_start = max(start, probe_end - win)
-                    if raw_bytes[probe_start:probe_end].translate(None, _B64_BYTES):
-                        bad_start = probe_start
-                        probe_end = probe_start
-                        win = min(win * 2, _TAIL_PROBE_MAX)
-                    else:
-                        break
-                if bad_start >= 0:
-                    m = _NON_B64_BYTES_RE.search(raw_bytes, bad_start, end)
-                    if m is not None:
-                        end = m.start()
+        cur = start
+        step = _SCAN_CHUNK_INITIAL
+        end = n
+        while cur < n:
+            nxt = cur + step
+            if nxt > n:
+                nxt = n
+            non_b64 = raw_bytes[cur:nxt].translate(None, _B64_BYTES)
+            if non_b64:
+                end = raw_bytes.find(non_b64[0], cur, nxt)
+                break
+            cur = nxt
+            if step < _SCAN_CHUNK_MAX:
+                step <<= 2
 
         if end - start >= 64:
             out.extend(raw_bytes[pos:start])
@@ -185,7 +137,7 @@ def _strip_b64_data_uris_bytes(raw_bytes: bytes, *, _first_idx: int = -1) -> byt
 
 
 def _strip_b64_data_uris_str(text: str, *, _first_idx: int = -1) -> str:
-    """Zero-encode string counterpart of `_strip_b64_data_uris_bytes` for in-memory traces."""
+    """Exact linear forward-scanning string counterpart of `_strip_b64_data_uris_bytes`."""
     marker = "data:image/"
     idx = _first_idx if _first_idx >= 0 else text.find(marker)
     if idx < 0:
@@ -194,12 +146,6 @@ def _strip_b64_data_uris_str(text: str, *, _first_idx: int = -1) -> str:
     n = len(text)
     out: list[str] = []
     pos = 0
-
-    q_hit = -1
-    bs_hit = -1
-    bs_scan = 0
-    col_hit = -1
-    col_scan = 0
 
     while idx >= 0:
         subtype_start = idx + 11
@@ -211,71 +157,23 @@ def _strip_b64_data_uris_str(text: str, *, _first_idx: int = -1) -> str:
             continue
 
         start = b64_pos + 8
-
-        if q_hit < start:
-            q_hit = text.find('"', start)
-            if q_hit < 0:
-                q_hit = n
-        end = q_hit
-        if end == n:
-            nl = text.find("\n", start, end)
-            if nl >= 0:
-                end = nl
-
-        if end - start >= 64:
-            if bs_hit >= start:
-                if bs_hit < end:
-                    end = bs_hit
-            else:
-                sf = start if start > bs_scan else bs_scan
-                if sf < end:
-                    found = text.find("\\", sf, end)
-                    if found >= 0:
-                        bs_hit = found
-                        bs_scan = found + 1
-                        end = found
-                    else:
-                        bs_hit = -1
-                        bs_scan = end
-
-        if end - start >= 64:
-            if col_hit >= start:
-                if col_hit < end:
-                    end = col_hit
-            else:
-                sf = start if start > col_scan else col_scan
-                if sf < end:
-                    found = text.find(":", sf, end)
-                    if found >= 0:
-                        col_hit = found
-                        col_scan = found + 1
-                        end = found
-                    else:
-                        col_hit = -1
-                        col_scan = end
-
-        span = end - start
-        if span >= 64:
-            if span <= _EXACT_SCAN_THRESHOLD:
-                m = _NON_B64_STR_RE.search(text, start, end)
-                if m is not None:
-                    end = m.start()
-            else:
-                win = _TAIL_PROBE_INITIAL
-                probe_end = end
-                bad_start = -1
-                while probe_end > start:
-                    probe_start = max(start, probe_end - win)
-                    if text[probe_start:probe_end].translate(_B64_STR_DELETE_MAP):
-                        bad_start = probe_start
-                        probe_end = probe_start
-                        win = min(win * 2, _TAIL_PROBE_MAX)
-                    else:
-                        break
-                if bad_start >= 0:
-                    m = _NON_B64_STR_RE.search(text, bad_start, end)
-                    if m is not None:
-                        end = m.start()
+        cur = start
+        step = _SCAN_CHUNK_INITIAL
+        end = n
+        while cur < n:
+            nxt = cur + step
+            if nxt > n:
+                nxt = n
+            # 1:1 char-to-byte projection: code points > 0xFF map to b'?' (not in _B64_BYTES),
+            # so non_b64[0] is guaranteed to locate the exact first non-base64 char in text[cur:nxt].
+            encoded = text[cur:nxt].encode("latin1", errors="replace")
+            non_b64 = encoded.translate(None, _B64_BYTES)
+            if non_b64:
+                end = cur + encoded.find(non_b64[0])
+                break
+            cur = nxt
+            if step < _SCAN_CHUNK_MAX:
+                step <<= 2
 
         if end - start >= 64:
             out.append(text[pos:start])
@@ -288,6 +186,27 @@ def _strip_b64_data_uris_str(text: str, *, _first_idx: int = -1) -> str:
 
     out.append(text[pos:])
     return "".join(out)
+
+
+def _is_toxillm_event_only_log(data: Any, lines: list[dict[str, Any]]) -> bool:
+    """Return True when payload is a pure ToxiLLM fault event log without conversation records."""
+    samples: list[dict[str, Any]] = []
+    if isinstance(data, dict):
+        samples = [data]
+    elif isinstance(data, list):
+        samples = [item for item in data[:20] if isinstance(item, dict)]
+    elif lines:
+        samples = [rec for rec in lines[:20] if isinstance(rec, dict)]
+    if not samples:
+        return False
+
+    event_hits = 0
+    for rec in samples:
+        if any(k in rec for k in _CONVERSATION_KEYS):
+            return False
+        if "event_id" in rec and ("fault_type" in rec or "rule_id" in rec):
+            event_hits += 1
+    return event_hits > 0 and event_hits * 2 >= len(samples)
 
 
 def _sanitize_jsonl_line(line: str) -> str:
@@ -469,7 +388,7 @@ def _decode_raw_text(raw_text: str) -> tuple[Any, list[dict[str, Any]]]:
 def detect_adapter(data: Any, lines: list[dict[str, Any]]) -> TraceAdapter:
     """Select the highest-confidence adapter by structural signature scoring."""
     best_adapter: TraceAdapter = ADAPTERS["openai_trace"]
-    best_score = -1.0
+    best_score = 0.0
     for adapter in ADAPTERS.values():
         score = adapter.sniff(data, lines)
         if score > best_score:
@@ -499,14 +418,20 @@ def load_trace(
     if data is None and not lines:
         raise ValueError(f"Unable to parse any valid JSON/JSONL records from {source_path}")
 
+    canonical_fmt = FORMAT_ALIASES.get(format_hint.strip().lower())
+    if canonical_fmt is None:
+        raise ValueError(f"Unsupported format_hint={format_hint!r}. Choose from: {sorted(FORMAT_ALIASES.keys())}")
+
+    if canonical_fmt == "auto" and _is_toxillm_event_only_log(data, lines):
+        raise ValueError(
+            f"Detected ToxiLLM fault event-only log without conversation turns in {source_path}. "
+            "Provide the companion conversation trace (e.g. chaos_attack_trace.v1.jsonl) instead."
+        )
+
     # A lone chat message or JSONL envelope is valid JSON too. Route it through
     # the same sniffing and parsing path as a multi-record transcript.
     if isinstance(data, dict) and ("role" in data or ("type" in data and ("message" in data or "payload" in data))):
         data, lines = None, [data]
-
-    canonical_fmt = FORMAT_ALIASES.get(format_hint.strip().lower())
-    if canonical_fmt is None:
-        raise ValueError(f"Unsupported format_hint={format_hint!r}. Choose from: {sorted(FORMAT_ALIASES.keys())}")
 
     adapter = detect_adapter(data, lines) if canonical_fmt == "auto" else ADAPTERS[canonical_fmt]
     return adapter.parse(data, lines, source_path=source_path, model_override=model_override)

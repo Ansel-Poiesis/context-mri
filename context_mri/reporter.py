@@ -7,7 +7,7 @@ import gzip
 import html
 import json
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Optional, Union
 
 from rich.console import Console
 from rich.panel import Panel
@@ -15,9 +15,21 @@ from rich.table import Table
 from rich.text import Text
 
 from .io_utils import atomic_write_text
-from .models import CacheModeLiteral, MRIScanReport, SurgeryResult
+from .models import CacheModeLiteral, CacheTTLTierLiteral, MRIScanReport, SurgeryResult
 from .surgeon import ALL_SURGERY_ACTIONS, apply_surgery, blocks_to_openai_messages, build_surgery_matrix
 from .tokenizer import MODEL_SPECS, get_model_spec
+
+
+def _safe_json_for_html(obj: Any) -> str:
+    """Serialize JSON safely for inline <script> blocks with complete tag/entity/separator escaping."""
+    raw = json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
+    return (
+        raw.replace("&", "\\u0026")
+        .replace("<", "\\u003c")
+        .replace(">", "\\u003e")
+        .replace("\u2028", "\\u2028")
+        .replace("\u2029", "\\u2029")
+    )
 
 
 def _grade_style(grade: str) -> str:
@@ -74,6 +86,25 @@ def render_terminal_report(
         summary_lines.append(
             f"[bold red]Dangling Tool Calls:[/] {len(report.dangling_tool_call_ids)} unclosed call(s) "
             f"({', '.join(report.dangling_tool_call_ids[:3])}) - will auto-repair on surgery export."
+        )
+    if report.chaos_correlation.has_chaos_events:
+        ch = report.chaos_correlation
+        owasp = ", ".join([*ch.owasp_asi[:3], *ch.owasp_mcp[:3]]) or "-"
+        summary_lines.append(
+            f"[bold red]ToxiLLM Chaos Attribution:[/] faults={ch.total_fault_events}  "
+            f"types={','.join(ch.fault_types[:4])}  owasp={owasp}  "
+            f"retry_tokens={ch.attributed_retry_tokens:,}"
+        )
+    if report.trace_tree.has_tree:
+        tt = report.trace_tree
+        summary_lines.append(
+            f"[bold cyan]Subagent Amplification:[/] CAF=x{tt.context_amplification_factor:.2f}  "
+            f"nodes={tt.node_count}  duplicated_prefix={tt.shared_prefix_duplicated_tokens:,} tok"
+        )
+    if report.reasoning_tax_ratio > 0 or report.cache_cliffs:
+        summary_lines.append(
+            f"[bold yellow]Gen-4 Telemetry:[/] reasoning_tax={report.reasoning_tax_ratio * 100:.1f}%  "
+            f"cache_cliffs={len(report.cache_cliffs)}"
         )
     con.print(Panel("\n".join(summary_lines), title=header, border_style="cyan", expand=True))
 
@@ -185,6 +216,13 @@ def render_terminal_report(
             f"{surgery.health_score_after}/100",
             f"+{surgery.health_score_after - surgery.health_score_before}",
         )
+        if surgery.total_invariants_count > 0:
+            surg_table.add_row(
+                "Preserved Invariants",
+                f"{surgery.total_invariants_count}",
+                f"{surgery.preserved_invariants_count}/{surgery.total_invariants_count}",
+                "INTACT" if surgery.invariants_intact else "DRIFT",
+            )
         con.print(surg_table)
         if surgery.action_notes:
             for note in surgery.action_notes:
@@ -253,6 +291,10 @@ def _serialize_matrix_entry(
         "health_score_before": res.health_score_before,
         "health_score_after": res.health_score_after,
         "dangling_calls_repaired": res.dangling_calls_repaired,
+        "compaction_tier": res.compaction_tier,
+        "preserved_invariants_count": res.preserved_invariants_count,
+        "total_invariants_count": res.total_invariants_count,
+        "invariants_intact": res.invariants_intact,
         "cache": {
             "first_mutated": ce.first_mutated_block_index if ce else None,
             "preserved_prefix_tokens": ce.preserved_prefix_tokens if ce else res.original_tokens,
@@ -260,6 +302,8 @@ def _serialize_matrix_entry(
             "prefix_preserved_pct": ce.prefix_preserved_pct if ce else 100.0,
             "hit_rate": ce.assumed_cache_hit_rate if ce else 0.85,
             "telemetry_grounded": ce.telemetry_grounded if ce else False,
+            "ttl_tier": ce.ttl_tier if ce else "auto",
+            "storage_cost_usd": ce.storage_cost_usd if ce else 0.0,
             "verdict": ce.verdict if ce else "NO_OP",
             "break_even_turns": ce.break_even_turns if ce else 0,
             "explanation": ce.explanation if ce else "",
@@ -272,17 +316,77 @@ def _serialize_matrix_entry(
     }
 
 
+def _build_matrix_for_html(
+    report: MRIScanReport,
+    *,
+    cache_mode: CacheModeLiteral,
+    trim_cache: dict[int, tuple[str, int]],
+    skip_messages: bool,
+    invariants_path: Optional[Union[str, Path]] = None,
+    ttl_tier: CacheTTLTierLiteral = "auto",
+    enforce_provider_quantization: bool = False,
+) -> dict[str, SurgeryResult]:
+    """Compute the 16-state surgery matrix, forwarding optional v4 invariants & cache-physics flags."""
+    if invariants_path is None and ttl_tier == "auto" and not enforce_provider_quantization:
+        return build_surgery_matrix(
+            report,
+            cache_mode=cache_mode,
+            _trim_cache=trim_cache,
+            skip_messages=skip_messages,
+        )
+
+    present_types = {f.pathology_type for f in report.findings}
+    active_flags = (
+        bool(present_types & {"stale_tool_bloat", "dangling_tool_call"}),
+        "retry_spiral" in present_types,
+        "buried_constraint" in present_types,
+        "verbose_tool_output" in present_types,
+    )
+    computed_by_eff: dict[tuple[bool, ...], SurgeryResult] = {}
+    matrix: dict[str, SurgeryResult] = {}
+    for mask in range(16):
+        bits = f"{mask:04b}"
+        chosen = [ALL_SURGERY_ACTIONS[i] for i in range(4) if bits[i] == "1"]
+        eff_key = tuple(bits[i] == "1" and active_flags[i] for i in range(4))
+        base_res = computed_by_eff.get(eff_key)
+        if base_res is None:
+            base_res = apply_surgery(
+                report,
+                chosen,
+                cache_mode=cache_mode,
+                ttl_tier=ttl_tier,
+                enforce_provider_quantization=enforce_provider_quantization,
+                invariants_path=invariants_path,
+                _trim_cache=trim_cache,
+                skip_messages=skip_messages,
+            )
+            computed_by_eff[eff_key] = base_res
+            matrix[bits] = base_res
+        else:
+            matrix[bits] = base_res.model_copy(update={"applied_actions": chosen})
+    return matrix
+
+
 def _build_html_payload(
     report: MRIScanReport,
     *,
     default_actions: Optional[list[str]] = None,
     default_cache_mode: CacheModeLiteral = "standard",
+    invariants_path: Optional[Union[str, Path]] = None,
+    ttl_tier: CacheTTLTierLiteral = "auto",
+    enforce_provider_quantization: bool = False,
 ) -> dict[str, Any]:
     """Build slim embedded JSON payload with standard + cache_safe 16-state surgery matrices."""
     is_mega_trace = report.total_tokens > 35_000 or len(report.blocks) > 160
     trim_cache: dict[int, tuple[str, int]] = {}
-    std_matrix = build_surgery_matrix(
-        report, cache_mode="standard", _trim_cache=trim_cache, skip_messages=is_mega_trace
+    std_matrix = _build_matrix_for_html(
+        report,
+        cache_mode="standard",
+        trim_cache=trim_cache,
+        skip_messages=is_mega_trace,
+        invariants_path=invariants_path,
+        ttl_tier=ttl_tier,
+        enforce_provider_quantization=enforce_provider_quantization,
     )
     # Reuse the 8 masks where pin_constraints_to_edges (bit 2) is OFF or no buried constraints exist
     has_buried = any(f.pathology_type == "buried_constraint" for f in report.findings)
@@ -290,8 +394,14 @@ def _build_html_payload(
     if not has_buried:
         safe_matrix = std_matrix
     else:
-        safe_matrix_all = build_surgery_matrix(
-            report, cache_mode="cache_safe", _trim_cache=trim_cache, skip_messages=is_mega_trace
+        safe_matrix_all = _build_matrix_for_html(
+            report,
+            cache_mode="cache_safe",
+            trim_cache=trim_cache,
+            skip_messages=is_mega_trace,
+            invariants_path=invariants_path,
+            ttl_tier=ttl_tier,
+            enforce_provider_quantization=enforce_provider_quantization,
         )
         for bits, std_res in std_matrix.items():
             safe_matrix[bits] = safe_matrix_all[bits] if bits[2] == "1" else std_res
@@ -308,21 +418,29 @@ def _build_html_payload(
         for orig_idx, (trimmed_text, saved_tok) in trim_cache.items()
         if saved_tok > 0
     }
+    if not trimmed_text_by_orig and "0001" in std_matrix:
+        idx_by_block_id = {b.block_id: b.index for b in report.blocks}
+        for cb in std_matrix["0001"].cleaned_blocks:
+            if cb.metadata.get("surgery_origin") == "trim_verbose_tool_outputs":
+                orig_idx = idx_by_block_id.get(cb.block_id)
+                if orig_idx is not None:
+                    trimmed_text_by_orig[orig_idx] = cb.content
 
     preview_cap = 1200 if is_mega_trace else 3000
 
     text_pool: list[str] = []
     text_pool_idx: dict[str, int] = {}
 
-    def _intern(val: Optional[str]) -> Optional[int]:
+    def _intern(val: Any) -> Optional[int]:
         if val is None:
             return None
-        existing = text_pool_idx.get(val)
+        key = val if isinstance(val, str) else json.dumps(val, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+        existing = text_pool_idx.get(key)
         if existing is not None:
             return existing
         new_id = len(text_pool)
-        text_pool.append(val)
-        text_pool_idx[val] = new_id
+        text_pool.append(key)
+        text_pool_idx[key] = new_id
         return new_id
 
     blocks_data = []
@@ -384,7 +502,12 @@ def _build_html_payload(
             refs = []
             for msg in messages:
                 entry = {k: v for k, v in msg.items() if k != "content"}
-                entry["c"] = _intern(msg.get("content"))
+                raw_content = msg.get("content")
+                if raw_content is None or isinstance(raw_content, str):
+                    entry["c"] = _intern(raw_content)
+                else:
+                    entry["c"] = _intern(raw_content)
+                    entry["cj"] = 1
                 sig = json.dumps(entry, ensure_ascii=False, separators=(",", ":"))
                 if sig not in message_ids:
                     message_ids[sig] = len(message_pool)
@@ -407,7 +530,9 @@ def _build_html_payload(
         name: {
             "input_per_m": spec.input_per_m,
             "cache_read_per_m": spec.cache_read_per_m,
-            "cache_write_per_m": spec.effective_cache_write_per_m(),
+            "cache_write_per_m": (
+                spec.effective_cache_write_1h_per_m() if ttl_tier == "1h" else spec.effective_cache_write_per_m()
+            ),
             "output_per_m": spec.output_per_m,
             "context_limit": spec.context_limit,
         }
@@ -436,6 +561,24 @@ def _build_html_payload(
             "telemetry_actual_cost_usd": report.telemetry.actual_input_cost_usd,
             "dangling_count": len(report.dangling_tool_call_ids),
             "is_mega_trace": is_mega_trace,
+            "reasoning_tax_ratio": report.reasoning_tax_ratio,
+            "cache_cliffs_count": len(report.cache_cliffs),
+            "chaos": {
+                "has_chaos_events": report.chaos_correlation.has_chaos_events,
+                "total_fault_events": report.chaos_correlation.total_fault_events,
+                "fault_types": list(report.chaos_correlation.fault_types),
+                "owasp_asi": list(report.chaos_correlation.owasp_asi),
+                "owasp_mcp": list(report.chaos_correlation.owasp_mcp),
+                "attributed_retry_tokens": report.chaos_correlation.attributed_retry_tokens,
+                "attributed_dangling_calls": report.chaos_correlation.attributed_dangling_calls,
+            },
+            "trace_tree": {
+                "has_tree": report.trace_tree.has_tree,
+                "node_count": report.trace_tree.node_count,
+                "branch_count": report.trace_tree.branch_count,
+                "context_amplification_factor": report.trace_tree.context_amplification_factor,
+                "shared_prefix_duplicated_tokens": report.trace_tree.shared_prefix_duplicated_tokens,
+            },
         },
         "default_bits": default_bits,
         "default_cache_mode": default_cache_mode,
@@ -459,6 +602,9 @@ def render_html_report(
     default_cache_mode: CacheModeLiteral = "standard",
     embed: bool = False,
     projected_turns: Optional[int] = None,
+    invariants_path: Optional[Union[str, Path]] = None,
+    ttl_tier: CacheTTLTierLiteral = "auto",
+    enforce_provider_quantization: bool = False,
 ) -> str:
     """Render a self-contained, zero-CDN interactive HTML MRI heatmap, KV cache analyzer, and surgery simulator.
 
@@ -468,12 +614,15 @@ def render_html_report(
         report,
         default_actions=default_actions,
         default_cache_mode=default_cache_mode,
+        invariants_path=invariants_path,
+        ttl_tier=ttl_tier,
+        enforce_provider_quantization=enforce_provider_quantization,
     )
     if projected_turns is not None:
         if projected_turns < 0:
             raise ValueError("projected_turns must be non-negative")
         payload["meta"]["projected_turns"] = projected_turns
-    json_blob = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).replace("<", "\\u003c")
+    json_blob = _safe_json_for_html(payload)
     use_gzip = bool(payload["meta"]["is_mega_trace"]) or len(json_blob) > 450_000
     if use_gzip:
         gz_b64 = base64.b64encode(gzip.compress(json_blob.encode("utf-8"), compresslevel=6)).decode("ascii")
@@ -482,9 +631,10 @@ def render_html_report(
         data_bootstrap = f"const MRI_DATA = {json_blob};\nconst __MRI_GZIP_B64 = null;"
 
     ui = Path(__file__).with_name("report_ui")
+    tokens_css = (ui / "tokens.css").read_text(encoding="utf-8")
     budget_js = (ui / "budget.js").read_text(encoding="utf-8")
     budget_css = (ui / "budget.css").read_text(encoding="utf-8")
-    safe_title = html.escape(f"ContextMRI v3.1 | {report.session_id}")
+    safe_title = html.escape(f"ContextMRI v4.0 | {report.session_id}")
     body_cls = ' class="embed-mode"' if embed else ""
 
     return f"""<!DOCTYPE html>
@@ -494,60 +644,11 @@ def render_html_report(
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>{safe_title}</title>
 <style>
-  :root {{
-    color-scheme: light dark;
-    --bg: oklch(0.985 0.004 240);
-    --surface: oklch(1 0 0);
-    --surface-subtle: oklch(0.968 0.006 240);
-    --border: oklch(0.885 0.01 240);
-    --border-strong: oklch(0.79 0.015 240);
-    --ink: oklch(0.20 0.018 245);
-    --ink-muted: oklch(0.47 0.016 245);
-    --healthy: oklch(0.54 0.13 168);
-    --healthy-bg: oklch(0.94 0.04 168);
-    --warn: oklch(0.60 0.15 72);
-    --warn-bg: oklch(0.95 0.045 80);
-    --critical: oklch(0.55 0.19 25);
-    --critical-bg: oklch(0.95 0.04 25);
-    --accent: oklch(0.49 0.14 255);
-    --accent-bg: oklch(0.94 0.035 255);
-    --excised: oklch(0.76 0.01 240);
-    --radius: 8px;
-    --mono: "JetBrains Mono", "Cascadia Mono", Consolas, ui-monospace, monospace;
-    --sans: "Segoe UI", "PingFang SC", "Microsoft YaHei UI", system-ui, -apple-system, sans-serif;
-  }}
-
-  @media (prefers-color-scheme: dark) {{
-    :root {{
-      --bg: oklch(0.16 0.014 245);
-      --surface: oklch(0.205 0.015 245);
-      --surface-subtle: oklch(0.24 0.015 245);
-      --border: oklch(0.32 0.014 245);
-      --border-strong: oklch(0.42 0.018 245);
-      --ink: oklch(0.93 0.008 240);
-      --ink-muted: oklch(0.70 0.012 240);
-      --healthy: oklch(0.72 0.14 168);
-      --healthy-bg: oklch(0.27 0.05 168);
-      --warn: oklch(0.78 0.14 75);
-      --warn-bg: oklch(0.28 0.05 75);
-      --critical: oklch(0.72 0.18 25);
-      --critical-bg: oklch(0.28 0.06 25);
-      --accent: oklch(0.72 0.15 255);
-      --accent-bg: oklch(0.27 0.06 255);
-      --excised: oklch(0.42 0.01 240);
-    }}
-  }}
-
-  * {{ box-sizing: border-box; }}
+{tokens_css}
 
   ::selection {{
-    background: var(--accent-bg);
+    background: var(--accent-soft);
     color: var(--ink);
-  }}
-
-  :focus-visible {{
-    outline: 2px solid var(--accent);
-    outline-offset: 2px;
   }}
 
   html, body {{
@@ -556,7 +657,7 @@ def render_html_report(
     background: var(--bg);
     color: var(--ink);
     font-family: var(--sans);
-    font-size: 15px;
+    font-size: 16px;
     line-height: 1.65;
     -webkit-font-smoothing: antialiased;
     scrollbar-width: none;
@@ -564,16 +665,9 @@ def render_html_report(
   html::-webkit-scrollbar, body::-webkit-scrollbar {{ display: none; }}
 
   body.embed-mode .brand h1 {{ display: none; }}
+  body.embed-mode .theme-toggle {{ display: none; }}
   body.embed-mode .shell {{ padding-top: 14px; }}
   body.embed-mode .topbar {{ padding-bottom: 12px; }}
-
-  @media (hover: hover) {{
-    .btn:hover {{ background: var(--surface-subtle); }}
-    .btn-primary:hover {{ filter: brightness(0.92); }}
-    .surgery-toggle:hover {{ border-color: var(--border-strong); }}
-    .list-row:hover {{ background: var(--surface-subtle); }}
-  }}
-  .btn:active {{ transform: scale(0.97); }}
 
   .num {{
     font-variant-numeric: tabular-nums;
@@ -581,7 +675,7 @@ def render_html_report(
   }}
 
   .shell {{
-    max-width: 1280px;
+    max-width: 1328px;
     margin: 0 auto;
     padding: 24px 28px 56px;
   }}
@@ -592,20 +686,40 @@ def render_html_report(
     align-items: center;
     justify-content: space-between;
     gap: 16px;
-    padding-bottom: 18px;
-    border-bottom: 1px solid var(--border);
+    padding-bottom: 16px;
   }}
 
-  .brand {{ display: flex; flex-direction: column; gap: 4px; }}
-  .brand h1 {{ margin: 0; font-size: 22px; line-height: 1.2; font-weight: 700; letter-spacing: -0.02em; }}
+  .brand {{ display: flex; flex-direction: column; gap: 4px; min-width: 0; }}
+  .brand h1 {{ margin: 0; font-size: 24px; line-height: 1.2; font-weight: 700; letter-spacing: -0.025em; }}
 
   .meta-strip {{
     display: flex;
     flex-wrap: wrap;
-    gap: 12px;
-    font-size: 12.5px;
+    align-items: center;
+    gap: 4px 12px;
+    font-size: 14px;
+    line-height: 1.5;
     color: var(--ink-muted);
     font-family: var(--mono);
+  }}
+
+  .gen4-strip {{
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    margin-bottom: 14px;
+    min-width: 0;
+  }}
+  .gen4-strip[hidden], .badge[hidden] {{ display: none; }}
+  .gen4-strip .badge {{
+    max-width: 100%;
+    min-width: 0;
+    white-space: normal;
+    overflow-wrap: anywhere;
+    word-break: break-word;
+    border-radius: var(--radius-sm);
+    text-align: left;
   }}
 
   .controls-right {{
@@ -615,28 +729,29 @@ def render_html_report(
     flex-wrap: wrap;
   }}
 
-  select, button {{
+  select, button, input {{
     font-family: inherit;
-    font-size: 13.5px;
-    line-height: 1.2;
-    border-radius: var(--radius);
+    font-size: 15px;
+    line-height: 1.25;
+    border-radius: var(--radius-sm);
     white-space: nowrap;
   }}
 
   .model-select {{
-    height: 36px;
+    min-height: 40px;
     padding: 0 10px;
-    border: 1px solid var(--border-strong);
+    border: 1px solid var(--border);
     background: var(--surface);
     color: var(--ink);
     font-family: var(--mono);
-    font-size: 12.5px;
+    font-size: 14px;
+    transition: background-color 120ms ease, border-color 120ms ease;
   }}
 
   .btn {{
-    height: 36px;
+    min-height: 40px;
     padding: 0 13px;
-    border: 1px solid var(--border-strong);
+    border: 1px solid var(--border);
     background: var(--surface);
     color: var(--ink);
     font-weight: 500;
@@ -644,41 +759,47 @@ def render_html_report(
     display: inline-flex;
     align-items: center;
     justify-content: center;
+    transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease, transform 90ms ease;
   }}
-  .btn:hover {{ background: var(--surface-subtle); }}
-  .btn:active {{ transform: scale(0.97); }}
-  .btn-active {{ background: var(--accent-bg); border-color: var(--accent); color: var(--accent); font-weight: 600; }}
-  .btn-primary {{ background: var(--ink); border-color: var(--ink); color: var(--surface); }}
-  .btn-primary:hover {{ background: oklch(0.28 0.02 245); }}
+  .btn:active:not(:disabled) {{ transform: scale(0.97); }}
 
   .kpi-grid {{
     display: grid;
-    grid-template-columns: repeat(5, minmax(0, 1fr));
+    grid-template-columns: repeat(4, minmax(0, 1fr));
     background: var(--surface);
-    margin-top: 18px;
+    margin-top: 16px;
     border: 1px solid var(--border);
-    border-radius: var(--radius);
+    border-radius: var(--radius-lg);
     overflow: hidden;
   }}
 
-  .kpi {{ padding: 15px 17px; border-right: 1px solid var(--border); }}
+  .kpi {{ padding: 15px 18px; border-right: 1px solid var(--border); min-width: 0; }}
   .kpi:last-child {{ border-right: none; }}
-  .kpi-label {{ font-size: 12.5px; color: var(--ink-muted); margin-bottom: 5px; }}
+  .kpi-label {{ font-size: 14px; color: var(--ink-muted); margin-bottom: 5px; }}
   .kpi-value {{ font-size: 23px; line-height: 1.2; font-weight: 700; font-family: var(--mono); font-variant-numeric: tabular-nums; }}
-  .kpi-delta {{ margin-top: 5px; font-size: 12.5px; font-family: var(--mono); font-variant-numeric: tabular-nums; color: var(--ink-muted); }}
+  .kpi-delta {{ margin-top: 5px; font-size: 14px; font-family: var(--mono); font-variant-numeric: tabular-nums; color: var(--ink-muted); }}
 
-  .delta-good {{ color: var(--healthy); font-weight: 600; }}
+  .delta-good {{ color: var(--ok); font-weight: 600; }}
   .delta-warn {{ color: var(--warn); font-weight: 600; }}
-  .delta-bad {{ color: var(--critical); font-weight: 600; }}
-
-  /* KV Prompt Cache Economics Strip */
+  .delta-bad {{ color: var(--danger); font-weight: 600; }}
 
   .section {{
-    margin-top: 18px;
+    margin-top: 16px;
     background: var(--surface);
     border: 1px solid var(--border);
-    border-radius: var(--radius);
+    border-radius: var(--radius-lg);
     padding: 20px 22px;
+  }}
+  .section.plans {{
+    padding: 0;
+    overflow: hidden;
+  }}
+  .section.plans .plan-head {{
+    padding: 16px 22px 14px;
+  }}
+  .section.plans .preset-row {{
+    margin: 0;
+    padding: 14px 22px 16px;
   }}
 
   .section-head {{
@@ -689,21 +810,31 @@ def render_html_report(
     gap: 12px;
     margin-bottom: 14px;
   }}
-  .section-title {{ margin: 0; font-size: 16px; line-height: 1.25; font-weight: 650; }}
-  .legend {{ display: flex; flex-wrap: wrap; gap: 14px; font-size: 13px; color: var(--ink-muted); }}
+  .section-title {{ margin: 0; font-size: 18px; line-height: 1.25; font-weight: 650; }}
+  .legend {{ display: flex; flex-wrap: wrap; gap: 10px 14px; font-size: 14px; color: var(--ink-muted); }}
   .legend-item {{ display: inline-flex; align-items: center; gap: 6px; }}
-  .swatch {{ width: 10px; height: 10px; border-radius: 2px; display: inline-block; }}
+  .swatch {{ width: 10px; height: 10px; border-radius: 2px; display: inline-block; flex-shrink: 0; }}
+  .swatch-excised {{
+    background: repeating-linear-gradient(
+      -45deg,
+      var(--stripe-exc-a),
+      var(--stripe-exc-a) 3px,
+      var(--stripe-exc-b) 3px,
+      var(--stripe-exc-b) 6px
+    );
+    border: 1px solid var(--border-strong);
+  }}
 
   .mri-stage {{ width: 100%; }}
-  .curve-svg {{ width: 100%; height: 196px; display: block; }}
+  .curve-svg {{ width: 100%; height: 218px; display: block; }}
   .band-row {{ margin-top: 12px; }}
-  .band-meta {{ display: flex; justify-content: space-between; font-size: 13px; color: var(--ink-muted); margin-bottom: 6px; }}
+  .band-meta {{ display: flex; justify-content: space-between; gap: 8px; font-size: 14px; color: var(--ink-muted); margin-bottom: 6px; }}
 
   .band-track {{
     display: flex;
     width: 100%;
     height: 34px;
-    border-radius: 5px;
+    border-radius: 6px;
     overflow: hidden;
     background: var(--surface-subtle);
     border: 1px solid var(--border);
@@ -712,61 +843,74 @@ def render_html_report(
 
   .slice {{
     height: 100%;
-    box-shadow: inset -0.5px 0 0 #ffffff70;
+    box-shadow: inset -0.5px 0 0 oklch(1 0 0 / 0.28);
     cursor: pointer;
     position: relative;
     min-width: 0;
   }}
-  .slice:last-child {{ border-right: none; }}
+  .slice:last-child {{ box-shadow: none; }}
   .slice:hover {{ filter: brightness(0.92); }}
   .slice.selected {{ outline: 2px solid var(--ink); outline-offset: -2px; z-index: 2; }}
 
   .slice-excised {{
     background: repeating-linear-gradient(
       -45deg,
-      oklch(0.90 0.008 240),
-      oklch(0.90 0.008 240) 4px,
-      oklch(0.96 0.004 240) 4px,
-      oklch(0.96 0.004 240) 8px
+      var(--stripe-exc-a),
+      var(--stripe-exc-a) 4px,
+      var(--stripe-exc-b) 4px,
+      var(--stripe-exc-b) 8px
     ) !important;
-    opacity: 0.72;
+    opacity: 0.88;
   }}
 
   .slice-collapsed {{
     background: repeating-linear-gradient(
       45deg,
-      oklch(0.86 0.07 25),
-      oklch(0.86 0.07 25) 4px,
-      oklch(0.95 0.03 25) 4px,
-      oklch(0.95 0.03 25) 8px
+      var(--stripe-col-a),
+      var(--stripe-col-a) 4px,
+      var(--stripe-col-b) 4px,
+      var(--stripe-col-b) 8px
     ) !important;
   }}
 
+  /* Hairline-divided flat surgery strip inside .section.plans (zero card-in-card) */
   .surgery-grid {{
     display: grid;
     grid-template-columns: repeat(4, minmax(0, 1fr));
-    gap: 12px;
-    margin-top: 16px;
-    padding-top: 16px;
+    gap: 0;
+    margin: 0;
+    padding: 0;
     border-top: 1px solid var(--border);
+    border-bottom: 1px solid var(--border);
   }}
 
   .surgery-toggle {{
     display: flex;
     flex-direction: column;
     gap: 6px;
-    padding: 12px 14px;
-    border: 1px solid var(--border);
-    border-radius: var(--radius);
-    background: var(--surface-subtle);
+    padding: 14px 18px;
+    border: none;
+    border-right: 1px solid var(--border);
+    border-radius: 0;
+    background: transparent;
     cursor: pointer;
     user-select: none;
+    min-width: 0;
+    transition: background-color 120ms ease;
   }}
-  .surgery-toggle.active {{ background: var(--accent-bg); border-color: var(--accent); }}
+  .surgery-toggle:last-child {{ border-right: none; }}
+  .surgery-toggle.active {{
+    background: var(--accent-soft);
+    box-shadow: inset 0 2px 0 var(--accent);
+  }}
+  .surgery-toggle:focus-within {{
+    outline: 2px solid var(--accent);
+    outline-offset: -2px;
+  }}
   .surgery-toggle-top {{ display: flex; align-items: center; justify-content: space-between; gap: 8px; }}
-  .surgery-toggle input[type="checkbox"] {{ width: 16px; height: 16px; accent-color: var(--accent); margin: 0; cursor: pointer; }}
-  .surgery-name {{ font-weight: 600; font-size: 14px; line-height: 1.3; }}
-  .surgery-impact {{ font-family: var(--mono); font-size: 12px; color: var(--ink-muted); font-variant-numeric: tabular-nums; }}
+  .surgery-toggle input[type="checkbox"] {{ width: 18px; height: 18px; accent-color: var(--accent-solid); margin: 0; cursor: pointer; }}
+  .surgery-name {{ font-weight: 600; font-size: 16px; line-height: 1.3; color: var(--ink); }}
+  .surgery-impact {{ font-family: var(--mono); font-size: 14px; color: var(--ink-muted); font-variant-numeric: tabular-nums; }}
 
   .preset-row {{
     display: flex;
@@ -777,20 +921,22 @@ def render_html_report(
     margin-top: 14px;
   }}
   .preset-group {{ display: flex; gap: 8px; flex-wrap: wrap; }}
+  .surgery-status {{ display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; min-width: 0; }}
 
   .split-grid {{
     display: grid;
     grid-template-columns: minmax(0, 0.95fr) minmax(0, 1.35fr);
     gap: 20px;
-    margin-top: 20px;
+    margin-top: 16px;
     align-items: start;
   }}
 
   .panel-flat {{
     background: var(--surface);
     border: 1px solid var(--border);
-    border-radius: var(--radius);
+    border-radius: var(--radius-lg);
     overflow: hidden;
+    min-width: 0;
   }}
 
   .pager:not([hidden]) {{
@@ -802,9 +948,9 @@ def render_html_report(
     border-bottom: 1px solid var(--border);
     background: var(--surface-subtle);
     padding: 10px 14px;
+    font-size: 14px;
     font-variant-numeric: tabular-nums;
   }}
-  .pager button:disabled {{ opacity: .5; cursor: default; }}
   .panel-header {{
     padding: 14px 18px;
     border-bottom: 1px solid var(--border);
@@ -813,37 +959,45 @@ def render_html_report(
     justify-content: space-between;
     gap: 10px;
   }}
+  .waste-summary {{ font-size: 14px; color: var(--ink-muted); }}
 
-  .list-row {{ padding: 14px 18px; border-bottom: 1px solid var(--border); cursor: pointer; }}
+  .list-row {{
+    padding: 14px 18px;
+    border-bottom: 1px solid var(--border);
+    cursor: pointer;
+    transition: background-color 120ms ease;
+  }}
   .list-row:last-child {{ border-bottom: none; }}
-  .list-row:hover {{ background: var(--surface-subtle); }}
-  .list-row.active-row {{ background: var(--accent-bg); }}
-  .row-head {{ display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 4px; }}
+  .list-row.active-row {{ background: var(--accent-soft); }}
+  .row-head {{ display: flex; align-items: center; justify-content: space-between; gap: 8px 10px; margin-bottom: 4px; }}
+  .row-head-left {{ display: flex; align-items: center; flex-wrap: wrap; gap: 6px; min-width: 0; }}
+  .row-head-right {{ display: flex; align-items: center; flex-wrap: wrap; gap: 8px; min-width: 0; }}
 
   .badge {{
-    display: inline-block;
-    padding: 2px 8px;
-    border-radius: 4px;
-    font-size: 12px;
-    font-weight: 600;
     font-family: var(--mono);
+    font-size: 14px;
+    font-weight: 600;
     white-space: nowrap;
   }}
-  .b-critical {{ background: var(--critical-bg); color: var(--critical); }}
-  .b-high {{ background: var(--warn-bg); color: var(--warn); }}
-  .b-medium {{ background: var(--accent-bg); color: var(--accent); }}
-  .b-low {{ background: var(--surface-subtle); color: var(--ink-muted); }}
-  .b-keep {{ background: var(--healthy-bg); color: var(--healthy); }}
-  .b-excised {{ background: oklch(0.92 0.008 240); color: var(--ink-muted); text-decoration: line-through; }}
-  .b-collapsed {{ background: var(--critical-bg); color: var(--critical); }}
-  .b-trimmed {{ background: var(--warn-bg); color: var(--warn); }}
-  .b-pinned_source {{ background: var(--accent-bg); color: var(--accent); }}
+  .b-critical {{ background: var(--danger-soft); color: var(--danger); border-color: var(--danger-border); }}
+  .b-high {{ background: var(--warn-soft); color: var(--warn); border-color: var(--warn-border); }}
+  .b-medium {{ background: var(--accent-soft); color: var(--accent); border-color: var(--accent-border); }}
+  .b-low {{ background: var(--surface-subtle); color: var(--ink-muted); border-color: var(--border); }}
+  .b-info {{ background: var(--info-soft); color: var(--info); border-color: var(--info-border); }}
+  .b-keep {{ background: var(--ok-soft); color: var(--ok); border-color: var(--ok-border); }}
+  .b-excised {{ background: var(--excised-bg); color: var(--excised-ink); border-color: var(--border); text-decoration: line-through; }}
+  .b-collapsed {{ background: var(--danger-soft); color: var(--danger); border-color: var(--danger-border); }}
+  .b-trimmed {{ background: var(--warn-soft); color: var(--warn); border-color: var(--warn-border); }}
+  .b-pinned_source {{ background: var(--accent-soft); color: var(--accent); border-color: var(--accent-border); }}
 
-  .finding-title {{ font-weight: 600; font-size: 14px; line-height: 1.35; }}
-  .finding-diag {{ font-size: 13px; color: var(--ink-muted); margin-top: 4px; }}
+  .finding-title {{ font-weight: 600; font-size: 15px; line-height: 1.4; color: var(--ink); }}
+  .finding-diag {{ font-size: 14px; color: var(--ink-muted); margin-top: 4px; }}
+  .finding-meta {{ font-size: 14px; color: var(--ink-muted); }}
+  .block-idx {{ font-weight: 600; font-size: 14px; color: var(--ink); }}
+  .block-tok {{ font-weight: 600; font-size: 14px; color: var(--ink); }}
   .block-preview {{
     font-family: var(--mono);
-    font-size: 12.5px;
+    font-size: 14px;
     color: var(--ink-muted);
     white-space: nowrap;
     overflow: hidden;
@@ -855,59 +1009,105 @@ def render_html_report(
     padding: 12px;
     background: var(--surface-subtle);
     border: 1px solid var(--border);
-    border-radius: 6px;
+    border-radius: var(--radius-sm);
     font-family: var(--mono);
-    font-size: 12.5px;
+    font-size: 14px;
     line-height: 1.55;
     white-space: pre-wrap;
-    word-break: break-word;
-    max-height: 280px;
+    overflow-wrap: anywhere;
+    max-height: 360px;
     overflow-y: auto;
   }}
 
   .filter-bar {{ display: flex; gap: 6px; flex-wrap: wrap; }}
   .filter-btn {{
-    height: 28px;
-    padding: 0 10px;
-    font-size: 12.5px;
+    min-height: 36px;
+    padding: 0 11px;
+    font-size: 14px;
+    font-weight: 500;
     border: 1px solid var(--border);
     background: var(--surface);
     color: var(--ink-muted);
     cursor: pointer;
-    border-radius: 5px;
+    border-radius: var(--radius-sm);
+    transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
   }}
-  .filter-btn.active {{ background: var(--ink); border-color: var(--ink); color: var(--surface); }}
+  .filter-btn.active {{
+    background: var(--accent-solid);
+    border-color: var(--accent-solid);
+    color: var(--accent-ink);
+    font-weight: 600;
+  }}
 
   .anatomy-strip {{
     display: flex;
     flex-wrap: wrap;
-    gap: 16px;
+    gap: 10px 16px;
     padding-top: 12px;
     margin-top: 12px;
     border-top: 1px solid var(--border);
-    font-size: 13px;
+    font-size: 14px;
     font-family: var(--mono);
     color: var(--ink-muted);
   }}
 
+  @media (hover: hover) {{
+    .btn:hover:not(:disabled) {{
+      background: var(--surface-hover);
+      border-color: var(--border-strong);
+      color: var(--ink);
+    }}
+    .btn.btn-primary:hover:not(:disabled) {{
+      background: var(--accent-hover);
+      border-color: var(--accent-hover);
+      color: var(--accent-ink);
+    }}
+    .btn-active:hover:not(:disabled),
+    .btn[aria-pressed="true"]:hover:not(:disabled) {{
+      background: color-mix(in oklch, var(--accent-soft) 78%, var(--accent-border));
+      border-color: var(--accent);
+      color: var(--accent);
+    }}
+    .model-select:hover:not(:disabled) {{
+      background: var(--surface-subtle);
+      border-color: var(--border-strong);
+    }}
+    .surgery-toggle:hover {{
+      background: var(--surface-hover);
+    }}
+    .surgery-toggle.active:hover {{
+      background: color-mix(in oklch, var(--accent-soft) 80%, var(--accent-border));
+    }}
+    .filter-btn:hover {{
+      background: var(--surface-hover);
+      border-color: var(--border-strong);
+      color: var(--ink);
+    }}
+    .filter-btn.active:hover {{
+      background: var(--accent-hover);
+      border-color: var(--accent-hover);
+      color: var(--accent-ink);
+    }}
+    .list-row:hover {{
+      background: var(--surface-subtle);
+    }}
+  }}
+
   @media (max-width: 1024px) {{
     .kpi-grid {{ grid-template-columns: repeat(2, minmax(0, 1fr)); }}
-    .kpi {{ border-bottom: 1px solid var(--border); }}
+    .kpi {{ border-right: 1px solid var(--border); border-bottom: 1px solid var(--border); }}
     .kpi:nth-child(2n) {{ border-right: none; }}
-    .kpi:last-child {{ grid-column: 1 / -1; border-bottom: 0; }}
-    .surgery-grid {{ grid-template-columns: repeat(2, minmax(0, 1fr)); }}
-    .split-grid {{ grid-template-columns: 1fr; }}
+    .kpi:nth-last-child(-n+2) {{ border-bottom: none; }}
+    .split-grid {{ grid-template-columns: minmax(0, 1fr); }}
   }}
   @media (max-width: 640px) {{
     .shell {{ padding: 16px; }}
-    .surgery-grid {{ grid-template-columns: 1fr; }}
     .controls-right, .model-select {{ max-width: 100%; }}
     .kpi {{ padding: 12px; }}
     .kpi-value {{ font-size: 20px; }}
-    .meta-strip, .kpi, .row-head {{ overflow-wrap: anywhere; }}
     .panel-header, .row-head, .row-head > div {{ flex-wrap: wrap; }}
-    .row-head {{ gap: 5px; }}
-    .btn, .filter-btn {{ min-height: 36px; }}
+    .row-head {{ gap: 6px; }}
+    .btn, .filter-btn {{ min-height: 40px; }}
     .split-grid {{ grid-template-columns: minmax(0, 1fr); }}
   }}
 {budget_css}
@@ -922,6 +1122,7 @@ def render_html_report(
     </div>
     <div class="controls-right">
       <span class="disclosure">报告含完整会话，分享前请脱敏</span>
+      <button type="button" class="btn theme-toggle" id="themeToggleBtn" aria-label="切换浅色或深色主题">深色主题</button>
       <select id="exportFmt" class="model-select" aria-label="导出协议格式">
         <option value="openai">OpenAI Chat</option>
         <option value="anthropic">Anthropic Messages</option>
@@ -930,6 +1131,8 @@ def render_html_report(
       <button type="button" class="btn btn-primary" id="exportBtn">导出 JSON</button>
     </div>
   </header>
+
+  <div class="gen4-strip" id="gen4Strip" aria-label="深度诊断遥测摘要" hidden></div>
 
   <section class="budget" aria-labelledby="budgetTitle">
     <div class="assumptions">
@@ -988,20 +1191,18 @@ def render_html_report(
         <button type="button" class="btn" id="undoBtn" disabled title="快捷键 Ctrl+Z">撤销</button>
         <button type="button" class="btn" id="redoBtn" disabled title="快捷键 Ctrl+Y">重做</button>
       </div>
-      <div class="meta-strip" id="surgeryNote"></div>
+      <div class="surgery-status">
+        <span class="badge b-keep" id="invariantsBadge" data-gen4="invariants" hidden></span>
+        <div class="meta-strip" id="surgeryNote"></div>
+      </div>
     </div>
   </section>
 
   <section class="kpi-grid" aria-label="核心诊断与手术指标">
     <div class="kpi">
-      <div class="kpi-label">裁剪后 Token</div>
+      <div class="kpi-label">上下文 Token</div>
       <div class="kpi-value" id="kpiTokens">-</div>
       <div class="kpi-delta" id="kpiTokensDelta">-</div>
-    </div>
-    <div class="kpi">
-      <div class="kpi-label">预计净节省</div>
-      <div class="kpi-value" id="kpiCost">-</div>
-      <div class="kpi-delta" id="kpiCostDelta">-</div>
     </div>
     <div class="kpi">
       <div class="kpi-label">有效信号密度</div>
@@ -1009,7 +1210,7 @@ def render_html_report(
       <div class="kpi-delta" id="kpiDensityDelta">-</div>
     </div>
     <div class="kpi">
-      <div class="kpi-label">约束位置评分</div>
+      <div class="kpi-label">约束平均注意力</div>
       <div class="kpi-value" id="kpiAttention">-</div>
       <div class="kpi-delta" id="kpiAttentionDelta">-</div>
     </div>
@@ -1020,21 +1221,20 @@ def render_html_report(
     </div>
   </section>
 
-
   <section class="section">
     <div class="section-head">
       <h2 class="section-title"><span title="Lost-in-the-Middle">位置风险估算与消息分布</span></h2>
       <div class="legend">
-        <span class="legend-item"><span class="swatch" style="background:oklch(0.54 0.13 168)"></span>系统 / 用户 / 有效信号</span>
-        <span class="legend-item"><span class="swatch" style="background:oklch(0.62 0.15 72)"></span>冗长工具回执</span>
-        <span class="legend-item"><span class="swatch" style="background:oklch(0.55 0.19 25)"></span>重复失败 / 中段约束</span>
-        <span class="legend-item"><span class="swatch" style="background:oklch(0.49 0.14 255)"></span>约束提醒</span>
-        <span class="legend-item"><span class="swatch" style="background:oklch(0.76 0.01 240)"></span>已移除</span>
+        <span class="legend-item"><span class="swatch" style="background:var(--ok)"></span>系统 / 用户 / 有效信号</span>
+        <span class="legend-item"><span class="swatch" style="background:var(--warn)"></span>冗长工具回执</span>
+        <span class="legend-item"><span class="swatch" style="background:var(--danger)"></span>重复失败 / 中段约束</span>
+        <span class="legend-item"><span class="swatch" style="background:var(--info)"></span>约束提醒</span>
+        <span class="legend-item"><span class="swatch swatch-excised"></span>已移除</span>
       </div>
     </div>
 
     <div class="mri-stage">
-      <svg id="attentionSvg" class="curve-svg" viewBox="0 0 1000 196" preserveAspectRatio="none" role="img" aria-label="位置注意力风险曲线"></svg>
+      <svg id="attentionSvg" class="curve-svg" viewBox="0 0 1000 218" role="img" aria-label="位置注意力风险曲线"></svg>
 
       <div class="band-row">
         <div class="band-meta">
@@ -1049,21 +1249,20 @@ def render_html_report(
           <span>裁剪结果</span>
           <span class="num" id="afterBandStat">-</span>
         </div>
-        <div style="width:100%;background:var(--surface-subtle);border-radius:5px;padding:0;border:1px solid var(--border);overflow:hidden;">
+        <div style="width:100%;background:var(--surface-subtle);border-radius:6px;padding:0;border:1px solid var(--border);overflow:hidden;">
           <div class="band-track band-track-after" id="afterBand" style="border:none;border-radius:0;"></div>
         </div>
       </div>
 
       <div class="anatomy-strip" id="anatomyStrip"></div>
     </div>
-
   </section>
 
   <section class="split-grid">
     <div class="panel-flat">
       <div class="panel-header">
         <h2 class="section-title" id="findingsHeading">诊断结果</h2>
-        <span class="num" style="font-size:13px;color:var(--ink-muted);" id="wasteSummary"></span>
+        <span class="num waste-summary" id="wasteSummary"></span>
       </div>
       <nav id="findingsPager" aria-label="病灶翻页" class="pager" hidden></nav>
       <div id="findingsList"></div>
@@ -1089,11 +1288,71 @@ def render_html_report(
 <script>
 {data_bootstrap}
 
-if (new URLSearchParams(window.location.search).get("embed") === "1") {{
+const __searchParams = new URLSearchParams(window.location.search);
+if (__searchParams.get("embed") === "1") {{
   document.body.classList.add("embed-mode");
 }}
 
+function readStoredTheme() {{
+  try {{
+    const t = window.localStorage.getItem("contextmri-theme");
+    return (t === "light" || t === "dark") ? t : null;
+  }} catch (_) {{
+    return null;
+  }}
+}}
+
+function writeStoredTheme(theme) {{
+  try {{
+    if (theme === "light" || theme === "dark") {{
+      window.localStorage.setItem("contextmri-theme", theme);
+    }} else {{
+      window.localStorage.removeItem("contextmri-theme");
+    }}
+  }} catch (_) {{}}
+}}
+
+function effectiveTheme() {{
+  const explicit = document.documentElement.dataset.theme;
+  if (explicit === "light" || explicit === "dark") return explicit;
+  return window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+}}
+
+function syncThemeToggleBtn() {{
+  const btn = document.getElementById("themeToggleBtn");
+  if (!btn) return;
+  const isDark = effectiveTheme() === "dark";
+  btn.textContent = isDark ? "浅色主题" : "深色主题";
+}}
+
+function applyTheme(theme) {{
+  if (theme === "light" || theme === "dark") {{
+    document.documentElement.dataset.theme = theme;
+  }} else {{
+    delete document.documentElement.dataset.theme;
+  }}
+  syncThemeToggleBtn();
+}}
+
+(() => {{
+  const paramTheme = __searchParams.get("theme");
+  const initialTheme = (paramTheme === "light" || paramTheme === "dark") ? paramTheme : readStoredTheme();
+  if (initialTheme) applyTheme(initialTheme);
+  else syncThemeToggleBtn();
+  window.addEventListener("message", (ev) => {{
+    const d = ev && ev.data;
+    if (d && d.type === "contextmri-theme" && (d.theme === "light" || d.theme === "dark" || d.theme === "auto")) {{
+      applyTheme(d.theme);
+    }}
+  }});
+  if (window.matchMedia) {{
+    const mq = window.matchMedia("(prefers-color-scheme: dark)");
+    if (mq.addEventListener) mq.addEventListener("change", syncThemeToggleBtn);
+  }}
+}})();
+
 const PAGE_SIZE = 20;
+const SEV_LABELS = {{ critical: "严重", high: "高危", medium: "中危", low: "低危" }};
 const state = {{
   bits: ["1", "1", "1", "1"],
   cacheMode: "standard",
@@ -1185,23 +1444,45 @@ function escapeHtml(str) {{
 }}
 
 function sliceColor(blk, disp) {{
-  if (disp === "excised") return "oklch(0.84 0.01 240)";
-  if (disp === "collapsed") return "oklch(0.68 0.14 25)";
+  if (disp === "excised") return "var(--excised-bg)";
+  if (disp === "collapsed") return "var(--danger)";
   if (blk.has_constraint && blk.zone === "middle_trough") {{
-    return disp === "pinned_source" ? "oklch(0.55 0.14 255)" : "oklch(0.55 0.19 25)";
+    return disp === "pinned_source" ? "var(--info)" : "var(--danger)";
   }}
-  if (blk.pathologies.includes("retry_spiral") || blk.pathologies.includes("dangling_tool_call") || blk.is_error) return "oklch(0.58 0.18 25)";
-  if (blk.pathologies.includes("stale_tool_bloat")) return "oklch(0.68 0.13 55)";
-  if (blk.pathologies.includes("verbose_tool_output") || disp === "trimmed") return "oklch(0.66 0.14 78)";
-  if (blk.type === "system") return "oklch(0.49 0.14 255)";
-  if (blk.type === "tool_result" || blk.type === "tool_call") return "oklch(0.64 0.07 205)";
-  return "oklch(0.58 0.11 168)";
+  if (blk.pathologies.includes("retry_spiral") || blk.pathologies.includes("dangling_tool_call") || blk.is_error) return "var(--danger)";
+  if (blk.pathologies.includes("stale_tool_bloat") || blk.pathologies.includes("verbose_tool_output") || disp === "trimmed") return "var(--warn)";
+  if (blk.type === "system") return "var(--info)";
+  if (blk.type === "tool_result" || blk.type === "tool_call") return "var(--accent)";
+  return "var(--ok)";
+}}
+
+function contentToText(content) {{
+  if (typeof content === "string") return content;
+  if (Array.isArray(content)) {{
+    return content.map(part => {{
+      if (typeof part === "string") return part;
+      if (!part || typeof part !== "object") return "";
+      if (typeof part.text === "string") return part.text;
+      if (part.type === "image_url") {{
+        const url = typeof part.image_url === "string" ? part.image_url : (part.image_url && part.image_url.url) || "";
+        return url ? `[image_url: ${{url.slice(0, 80)}}]` : "[image_url]";
+      }}
+      if (part.type === "input_image") return "[input_image]";
+      return `[${{part.type || "part"}}]`;
+    }}).filter(Boolean).join("\\n");
+  }}
+  if (content && typeof content === "object") return JSON.stringify(content);
+  return "";
 }}
 
 function reconstructMessagesForExport(sim) {{
   return sim.msg_refs.map(id => {{
-    const {{ c, ...message }} = MRI_DATA.message_pool[id];
-    return {{ ...message, content: c === null ? null : MRI_DATA.text_pool[c] }};
+    const {{ c, cj, ...message }} = MRI_DATA.message_pool[id];
+    let content = c === null ? null : MRI_DATA.text_pool[c];
+    if (cj && typeof content === "string") {{
+      try {{ content = JSON.parse(content); }} catch {{}}
+    }}
+    return {{ ...message, content }};
   }});
 }}
 
@@ -1217,11 +1498,24 @@ function toAnthropicExport(openaiMsgs) {{
     }}
   }};
   for (const m of openaiMsgs) {{
-    const text = (m.content || "").trim();
+    const text = contentToText(m.content).trim();
     if (m.role === "system" || m.role === "developer") {{
       if (text) system.push({{ type: "text", text }});
     }} else if (m.role === "user") {{
-      if (text) pushMsg("user", [{{ type: "text", text }}]);
+      if (Array.isArray(m.content)) {{
+        const blks = [];
+        for (const p of m.content) {{
+          if (p && typeof p === "object" && p.type === "text" && p.text) blks.push({{ type: "text", text: String(p.text) }});
+          else if (p && typeof p === "object" && p.type === "image") blks.push(p);
+          else {{
+            const fallback = contentToText([p]).trim();
+            if (fallback) blks.push({{ type: "text", text: fallback }});
+          }}
+        }}
+        if (blks.length) pushMsg("user", blks);
+      }} else if (text) {{
+        pushMsg("user", [{{ type: "text", text }}]);
+      }}
     }} else if (m.role === "assistant") {{
       const blks = [];
       if (text) blks.push({{ type: "text", text }});
@@ -1232,7 +1526,7 @@ function toAnthropicExport(openaiMsgs) {{
       }}
       pushMsg("assistant", blks);
     }} else if (m.role === "tool") {{
-      pushMsg("user", [{{ type: "tool_result", tool_use_id: m.tool_call_id, content: m.content || "" }}]);
+      pushMsg("user", [{{ type: "tool_result", tool_use_id: m.tool_call_id, content: typeof m.content === "string" ? m.content : contentToText(m.content) }}]);
     }}
   }}
   if (system.length) system[system.length - 1].cache_control = {{ type: "ephemeral" }};
@@ -1246,26 +1540,113 @@ function toResponsesExport(openaiMsgs) {{
   const instructions = [];
   const input = [];
   for (const m of openaiMsgs) {{
-    const text = (m.content || "").trim();
+    const text = contentToText(m.content).trim();
     if (m.role === "system" || m.role === "developer") {{
       if (text) instructions.push(text);
     }} else if (m.role === "user") {{
-      input.push({{ type: "message", role: "user", content: [{{ type: "input_text", text: m.content || "" }}] }});
+      if (Array.isArray(m.content)) {{
+        const parts = m.content.map(p => {{
+          if (p && typeof p === "object" && p.type === "text") return {{ type: "input_text", text: String(p.text || "") }};
+          if (p && typeof p === "object" && p.type === "image_url") {{
+            const url = typeof p.image_url === "string" ? p.image_url : (p.image_url && p.image_url.url) || "";
+            return {{ type: "input_image", image_url: url }};
+          }}
+          if (p && typeof p === "object" && p.type === "input_image") return p;
+          return {{ type: "input_text", text: contentToText([p]) }};
+        }});
+        input.push({{ type: "message", role: "user", content: parts }});
+      }} else {{
+        input.push({{ type: "message", role: "user", content: [{{ type: "input_text", text: typeof m.content === "string" ? m.content : text }}] }});
+      }}
     }} else if (m.role === "assistant") {{
       if (text) input.push({{ type: "message", role: "assistant", content: [{{ type: "output_text", text }}] }});
       for (const tc of (m.tool_calls || [])) {{
         input.push({{ type: "function_call", call_id: tc.id, name: tc.function.name, arguments: tc.function.arguments || "{{}}" }});
       }}
     }} else if (m.role === "tool") {{
-      input.push({{ type: "function_call_output", call_id: m.tool_call_id, output: m.content || "" }});
+      input.push({{ type: "function_call_output", call_id: m.tool_call_id, output: typeof m.content === "string" ? m.content : contentToText(m.content) }});
     }}
   }}
   return {{ schema: "context-mri/sanitized-messages/v2-responses", model: state.model, instructions: instructions.join("\\n\\n"), input }};
 }}
 
+function renderGen4Insights() {{
+  const strip = byId("gen4Strip");
+  if (!strip) return;
+  const meta = MRI_DATA.meta;
+  const chips = [];
+
+  const chaos = meta.chaos;
+  if (chaos && chaos.has_chaos_events) {{
+    chips.push(`<span class="badge b-critical" data-gen4="chaos">ToxiLLM 故障归因 ${{Number(chaos.total_fault_events || 0)}} 次</span>`);
+    for (const ft of (chaos.fault_types || []).slice(0, 4)) {{
+      chips.push(`<span class="badge b-high" data-gen4="chaos-fault">${{escapeHtml(ft)}}</span>`);
+    }}
+    for (const code of (chaos.owasp_asi || []).slice(0, 4)) {{
+      chips.push(`<span class="badge b-critical" data-gen4="owasp-asi">${{escapeHtml(code)}}</span>`);
+    }}
+    for (const code of (chaos.owasp_mcp || []).slice(0, 4)) {{
+      chips.push(`<span class="badge b-high" data-gen4="owasp-mcp">${{escapeHtml(code)}}</span>`);
+    }}
+    if (Number(chaos.attributed_retry_tokens || 0) > 0) {{
+      chips.push(`<span class="badge b-low" data-gen4="chaos-retry">归因重试 ${{Number(chaos.attributed_retry_tokens).toLocaleString()}} tok</span>`);
+    }}
+  }}
+
+  const tree = meta.trace_tree;
+  if (tree && tree.has_tree) {{
+    const caf = Number(tree.context_amplification_factor || 1).toFixed(2);
+    const dup = Number(tree.shared_prefix_duplicated_tokens || 0);
+    const dupText = dup > 0 ? ` 重复前缀 ${{dup.toLocaleString()}} tok` : "";
+    chips.push(`<span class="badge b-medium" data-gen4="subagent-caf">子代理放大 CAF x${{caf}}${{dupText}}</span>`);
+  }}
+
+  const rTax = Number(meta.reasoning_tax_ratio || 0);
+  if (rTax > 0) {{
+    const cls = rTax >= 0.35 ? "b-high" : "b-info";
+    chips.push(`<span class="badge ${{cls}}" data-gen4="reasoning-tax">推理税 ${{(rTax * 100).toFixed(1)}}%</span>`);
+  }}
+
+  const cliffs = Number(meta.cache_cliffs_count || 0);
+  if (cliffs > 0) {{
+    chips.push(`<span class="badge b-critical" data-gen4="cache-cliffs">缓存断崖 ${{cliffs}} 处</span>`);
+  }}
+
+  if (chips.length) {{
+    strip.innerHTML = chips.join("");
+    strip.hidden = false;
+  }} else {{
+    strip.innerHTML = "";
+    strip.hidden = true;
+  }}
+}}
+
 function initStaticControls() {{
   const meta = MRI_DATA.meta;
-  byId("metaStrip").textContent = `${{meta.session_id}}　${{meta.total_turns}} 轮 / ${{meta.total_blocks}} 块　${{meta.tokenizer_backend === "hybrid-zero-dep" ? "本地估算" : meta.tokenizer_backend}}`;
+  const metaStrip = byId("metaStrip");
+  metaStrip.textContent = "";
+  const idSpan = document.createElement("span");
+  idSpan.className = "meta-id";
+  idSpan.textContent = String(meta.session_id || "");
+  const countSpan = document.createElement("span");
+  countSpan.className = "meta-part";
+  countSpan.textContent = `${{meta.total_turns}} 轮 / ${{meta.total_blocks}} 块`;
+  const tokSpan = document.createElement("span");
+  tokSpan.className = "meta-part";
+  tokSpan.textContent = meta.tokenizer_backend === "hybrid-zero-dep" ? "本地估算" : String(meta.tokenizer_backend || "");
+  metaStrip.append(idSpan, countSpan, tokSpan);
+
+  const themeBtn = byId("themeToggleBtn");
+  if (themeBtn) {{
+    syncThemeToggleBtn();
+    themeBtn.addEventListener("click", () => {{
+      const next = effectiveTheme() === "dark" ? "light" : "dark";
+      writeStoredTheme(next);
+      applyTheme(next);
+    }});
+  }}
+
+  renderGen4Insights();
 
   const sel = document.getElementById("modelSelect");
   const modelNames = Object.keys(MRI_DATA.models);
@@ -1390,14 +1771,23 @@ function initStaticControls() {{
       constraint_attention_before: sim.constraint_attention_before,
       constraint_attention_after: sim.constraint_attention_after,
       health_score_before: sim.health_score_before, health_score_after: sim.health_score_after,
-      dangling_calls_repaired: sim.dangling_calls_repaired, cache_mode: state.cacheMode,
+      dangling_calls_repaired: sim.dangling_calls_repaired,
+      compaction_tier: sim.compaction_tier || "none",
+      preserved_invariants_count: sim.preserved_invariants_count || 0,
+      total_invariants_count: sim.total_invariants_count || 0,
+      invariants_intact: sim.invariants_intact !== false,
+      cache_mode: state.cacheMode,
       cache_verdict: ce.verdict, break_even_turns: ce.breakEven
     }};
     const blob = new Blob([JSON.stringify(out, null, 2)], {{ type: "application/json;charset=utf-8" }});
     const url = URL.createObjectURL(blob);
+    const safeSession = String(MRI_DATA.meta.session_id || "session")
+      .replace(/[^a-zA-Z0-9._-]+/g, "_")
+      .replace(/^_+|_+$/g, "")
+      .slice(0, 64) || "session";
     const a = document.createElement("a");
     a.href = url;
-    a.download = `${{MRI_DATA.meta.session_id}}_${{fmt}}_${{currentKey()}}.json`;
+    a.download = `${{safeSession}}_${{fmt}}_${{currentKey()}}.json`;
     document.body.appendChild(a);
     a.click();
     a.remove();
@@ -1414,7 +1804,7 @@ function syncCheckboxes() {{
 
 function renderAttentionCurve(sim) {{
   const svg = document.getElementById("attentionSvg");
-  const W = Math.max(225, svg.clientWidth), H = 196, padL = 36, padR = 10, padT = 18, padB = 26;
+  const W = Math.max(240, svg.clientWidth || 1000), H = 218, padL = 42, padR = 14, padT = 38, padB = 28;
   svg.setAttribute("viewBox", `0 0 ${{W}} ${{H}}`);
   const plotW = W - padL - padR;
   const plotH = H - padT - padB;
@@ -1434,7 +1824,7 @@ function renderAttentionCurve(sim) {{
       const cx = xOf(b.mid_ratio);
       const cy = yOf(b.attention);
       const isBuried = b.zone === "middle_trough" && b.attention < 0.56;
-      return `<circle cx="${{cx.toFixed(1)}}" cy="${{cy.toFixed(1)}}" r="5" fill="${{isBuried ? "oklch(0.55 0.19 25)" : "oklch(0.54 0.13 168)"}}" opacity="0.38" />`;
+      return `<circle cx="${{cx.toFixed(1)}}" cy="${{cy.toFixed(1)}}" r="5" fill="${{isBuried ? "var(--danger)" : "var(--ok)"}}" opacity="0.38" />`;
     }}).join("");
 
   const postConstraintDots = sim.constraint_points
@@ -1442,36 +1832,37 @@ function renderAttentionCurve(sim) {{
       const cx = xOf(pt.x);
       const cy = yOf(pt.y);
       const color = pt.pinned
-        ? "oklch(0.49 0.14 255)"
-        : (pt.zone === "middle_trough" && pt.y < 0.56 ? "oklch(0.55 0.19 25)" : "oklch(0.54 0.13 168)");
+        ? "var(--info)"
+        : (pt.zone === "middle_trough" && pt.y < 0.56 ? "var(--danger)" : "var(--ok)");
       return `
         <g>
-          <circle cx="${{cx.toFixed(1)}}" cy="${{cy.toFixed(1)}}" r="6.5" fill="${{color}}" stroke="#ffffff" stroke-width="2" />
+          <circle cx="${{cx.toFixed(1)}}" cy="${{cy.toFixed(1)}}" r="6.5" fill="${{color}}" stroke="var(--surface)" stroke-width="2" />
           <title>${{escapeHtml(pt.label)}} (pos=${{(pt.x*100).toFixed(1)}}%, risk_weight=${{pt.y.toFixed(2)}})</title>
         </g>`;
     }}).join("");
 
+  const midLabel = W < 290 ? "中段低谷" : "中段低谷（估算）";
   svg.innerHTML = `
-    <rect x="${{xOf(0)}}" y="${{padT}}" width="${{(xOf(0.16)-xOf(0)).toFixed(1)}}" height="${{plotH}}" fill="var(--healthy-bg)" opacity="0.65" />
-    <rect x="${{xOf(0.16)}}" y="${{padT}}" width="${{(xOf(0.84)-xOf(0.16)).toFixed(1)}}" height="${{plotH}}" fill="var(--critical-bg)" opacity="0.50" />
-    <rect x="${{xOf(0.84)}}" y="${{padT}}" width="${{(xOf(1.0)-xOf(0.84)).toFixed(1)}}" height="${{plotH}}" fill="var(--healthy-bg)" opacity="0.65" />
+    <rect x="${{xOf(0)}}" y="${{padT}}" width="${{(xOf(0.16)-xOf(0)).toFixed(1)}}" height="${{plotH}}" fill="var(--ok-soft)" opacity="0.72" />
+    <rect x="${{xOf(0.16)}}" y="${{padT}}" width="${{(xOf(0.84)-xOf(0.16)).toFixed(1)}}" height="${{plotH}}" fill="var(--danger-soft)" opacity="0.58" />
+    <rect x="${{xOf(0.84)}}" y="${{padT}}" width="${{(xOf(1.0)-xOf(0.84)).toFixed(1)}}" height="${{plotH}}" fill="var(--ok-soft)" opacity="0.72" />
 
     <line x1="${{padL}}" y1="${{yOf(0.5)}}" x2="${{W-padR}}" y2="${{yOf(0.5)}}" stroke="var(--border-strong)" stroke-dasharray="4 4" />
     <line x1="${{padL}}" y1="${{yOf(0.25)}}" x2="${{W-padR}}" y2="${{yOf(0.25)}}" stroke="var(--border)" stroke-dasharray="2 4" />
 
-    <polygon points="${{areaPts}}" fill="var(--accent)" opacity="0.12" />
+    <polygon points="${{areaPts}}" fill="var(--accent)" opacity="0.13" />
     <polyline points="${{pts.join(" ")}}" fill="none" stroke="var(--accent)" stroke-width="2.4" />
 
     ${{origConstraintDots}}
     ${{postConstraintDots}}
 
-    <text x="${{xOf(0.08)}}" y="${{padT + 14}}" text-anchor="middle" font-size="14" fill="var(--healthy)" font-family="var(--mono)">开头</text>
-    <text x="${{xOf(0.50)}}" y="${{padT + 14}}" text-anchor="middle" font-size="14" fill="var(--critical)" font-family="var(--mono)">中段低谷（估算）</text>
-    <text x="${{xOf(0.92)}}" y="${{padT + 14}}" text-anchor="middle" font-size="14" fill="var(--healthy)" font-family="var(--mono)">结尾</text>
+    <text x="${{xOf(0).toFixed(1)}}" y="20" text-anchor="start" font-size="14" font-weight="600" fill="var(--ok)" font-family="var(--sans)">开头</text>
+    <text x="${{xOf(0.50).toFixed(1)}}" y="20" text-anchor="middle" font-size="14" font-weight="600" fill="var(--danger)" font-family="var(--sans)">${{midLabel}}</text>
+    <text x="${{xOf(1.0).toFixed(1)}}" y="20" text-anchor="end" font-size="14" font-weight="600" fill="var(--ok)" font-family="var(--sans)">结尾</text>
 
-    <text x="${{padL - 8}}" y="${{yOf(1.0) + 4}}" text-anchor="end" font-size="14" fill="var(--ink-muted)" font-family="var(--mono)">1.0</text>
-    <text x="${{padL - 8}}" y="${{yOf(0.5) + 4}}" text-anchor="end" font-size="14" fill="var(--ink-muted)" font-family="var(--mono)">0.5</text>
-    <text x="${{padL - 8}}" y="${{yOf(0.22) + 4}}" text-anchor="end" font-size="14" fill="var(--ink-muted)" font-family="var(--mono)">0.2</text>
+    <text x="${{padL - 8}}" y="${{yOf(1.0) + 5}}" text-anchor="end" font-size="14" fill="var(--ink-muted)" font-family="var(--mono)">1.0</text>
+    <text x="${{padL - 8}}" y="${{yOf(0.5) + 5}}" text-anchor="end" font-size="14" fill="var(--ink-muted)" font-family="var(--mono)">0.5</text>
+    <text x="${{padL - 8}}" y="${{yOf(0.22) + 5}}" text-anchor="end" font-size="14" fill="var(--ink-muted)" font-family="var(--mono)">0.2</text>
 
     <text x="${{xOf(0)}}" y="${{H - 6}}" text-anchor="start" font-size="14" fill="var(--ink-muted)" font-family="var(--mono)">0%</text>
     <text x="${{xOf(0.5)}}" y="${{H - 6}}" text-anchor="middle" font-size="14" fill="var(--ink-muted)" font-family="var(--mono)">50%</text>
@@ -1490,7 +1881,7 @@ function renderBands(sim) {{
     if (disp === "collapsed") cls.push("slice-collapsed");
     if (state.selectedBlock === b.index) cls.push("selected");
     const color = sliceColor(b, disp);
-    return `<div class="${{cls.join(" ")}}" data-block="${{b.index}}" style="width:${{pct.toFixed(3)}}%;background:${{color}};" title="#${{b.index}} ${{b.type}} (${{b.tokens}} tok) [${{disp}}]"></div>`;
+    return `<div class="${{cls.join(" ")}}" data-block="${{b.index}}" style="width:${{pct.toFixed(3)}}%;background:${{color}};" title="#${{b.index}} ${{escapeHtml(b.type)}} (${{b.tokens}} tok) [${{disp}}]"></div>`;
   }}).join("");
 
   beforeBand.querySelectorAll(".slice").forEach(el => {{
@@ -1508,12 +1899,12 @@ function renderBands(sim) {{
   const totalAfter = Math.max(1, sim.cleaned_tokens);
   afterBand.innerHTML = sim.cleaned_band.map(cb => {{
     const pct = (cb.tokens / totalAfter) * 100;
-    let color = "oklch(0.58 0.11 168)";
-    if (cb.origin === "pin_constraints_to_edges" || cb.type === "system") color = "oklch(0.49 0.14 255)";
-    else if (cb.origin === "trim_verbose_tool_outputs") color = "oklch(0.64 0.12 145)";
-    else if (cb.origin === "collapse_retry_spirals") color = "oklch(0.62 0.12 85)";
-    else if (cb.type === "tool_result" || cb.type === "tool_call") color = "oklch(0.64 0.07 205)";
-    return `<div class="slice" style="width:${{pct.toFixed(3)}}%;background:${{color}};" title="${{cb.type}} (${{cb.tokens}} tok)"></div>`;
+    let color = "var(--ok)";
+    if (cb.origin === "pin_constraints_to_edges" || cb.type === "system") color = "var(--info)";
+    else if (cb.origin === "trim_verbose_tool_outputs") color = "var(--accent)";
+    else if (cb.origin === "collapse_retry_spirals") color = "var(--warn)";
+    else if (cb.type === "tool_result" || cb.type === "tool_call") color = "var(--accent-border)";
+    return `<div class="slice" style="width:${{pct.toFixed(3)}}%;background:${{color}};" title="${{escapeHtml(cb.type)}} (${{cb.tokens}} tok)"></div>`;
   }}).join("");
 
   document.getElementById("afterBandStat").textContent =
@@ -1529,7 +1920,7 @@ function jumpToBlock(idx, toggle = false) {{
   document.querySelectorAll(".filter-btn").forEach(b => b.classList.toggle("active", b.dataset.filter === "all"));
   renderDynamic();
   byId("blocksList").querySelector("[aria-expanded=true]")?.focus({{preventScroll:true}});
-  document.querySelector(`[data-row-block="${{idx}}"]`).scrollIntoView({{ block: "center" }});
+  document.querySelector(`[data-row-block="${{idx}}"]`)?.scrollIntoView({{ block: "center" }});
 }}
 
 function pageItems(items, pagerId, pageKey, rerender) {{
@@ -1565,19 +1956,20 @@ function renderFindings() {{
 
   list.innerHTML = pageItems(MRI_DATA.findings, "findingsPager", "findingPage", renderFindings).map(f => {{
     const blkText = !f.block_indices.length
-      ? "Global"
+      ? "全局"
       : (f.block_indices.length === 1
         ? `#${{f.block_indices[0]}}`
-        : `#${{f.block_indices[0]}}–#${{f.block_indices[f.block_indices.length - 1]}} (${{f.block_indices.length}} blocks)`);
+        : `#${{f.block_indices[0]}}–#${{f.block_indices[f.block_indices.length - 1]}} (${{f.block_indices.length}} 块)`);
     const wasteBadge = f.wasted_tokens > 0 ? `<span class="num">-${{f.wasted_tokens.toLocaleString()}} tok</span>` : `<span class="num">结构风险</span>`;
+    const sevText = SEV_LABELS[f.severity] || escapeHtml(f.severity);
     return `
       <div class="list-row" data-jump="${{f.block_indices[0] ?? 0}}">
         <div class="row-head">
-          <div>
-            <span class="badge b-${{f.severity}}">${{f.severity.toUpperCase()}}</span>
-            <span class="num" style="font-size:12px;color:var(--ink-muted);margin-left:6px;">${{escapeHtml(f.pathology_type)}}</span>
+          <div class="row-head-left">
+            <span class="badge b-${{escapeHtml(f.severity)}}" data-sev="${{escapeHtml(f.severity)}}">${{sevText}}</span>
+            <span class="num meta-code">${{escapeHtml(f.pathology_type)}}</span>
           </div>
-          <div style="font-size:12.5px;color:var(--ink-muted);">${{blkText}} | ${{wasteBadge}}</div>
+          <div class="finding-meta">${{blkText}} | ${{wasteBadge}}</div>
         </div>
         <div class="finding-title">${{escapeHtml(f.title)}}</div>
         <div class="finding-diag">${{escapeHtml(f.diagnosis)}}</div>
@@ -1621,14 +2013,14 @@ function renderBlocks() {{
     return `
       <div class="list-row ${{isSel ? "active-row" : ""}}" data-row-block="${{b.index}}">
         <div class="row-head">
-          <div>
-            <span class="num" style="font-weight:600;">#${{b.index}}</span>
-            <span class="num" style="font-size:12.5px;color:var(--ink-muted);margin-left:6px;">T${{b.turn}} ${{escapeHtml(b.type)}}${{tagExtra}}</span>
+          <div class="row-head-left">
+            <span class="num block-idx">#${{b.index}}</span>
+            <span class="num block-meta">T${{b.turn}} ${{escapeHtml(b.type)}}${{tagExtra}}</span>
           </div>
-          <div style="display:flex;align-items:center;gap:8px;">
-            <span class="num" style="font-size:12.5px;color:var(--ink-muted);">attn=${{b.attention.toFixed(2)}}</span>
-            <span class="num" style="font-size:13px;font-weight:600;">${{b.tokens.toLocaleString()}} tok</span>
-            <span class="badge b-${{disp}}">${{status || disp.toUpperCase()}}</span>
+          <div class="row-head-right">
+            <span class="num block-meta">attn=${{b.attention.toFixed(2)}}</span>
+            <span class="num block-tok">${{b.tokens.toLocaleString()}} tok</span>
+            <span class="badge b-${{escapeHtml(disp)}}">${{status || escapeHtml(disp)}}</span>
           </div>
         </div>
         <div class="block-preview">${{escapeHtml(b.preview)}}</div>
@@ -1664,7 +2056,6 @@ function renderDynamic() {{
     const diff = (other.cleaned_tokens - sim.cleaned_tokens) * (enabled ? 1 : -1);
     el.querySelector(".surgery-impact").textContent = (enabled ? "" : "启用后") +
       (diff ? (diff > 0 ? "减少 " : "增加 ") + Math.abs(diff).toLocaleString() + " Token" : "数量不变");
-
   }});
 
   document.getElementById("kpiTokens").textContent = sim.cleaned_tokens.toLocaleString();
@@ -1680,13 +2071,6 @@ function renderDynamic() {{
     tokDeltaEl.className = "kpi-delta";
     tokDeltaEl.textContent = `原始输入 ${{sim.original_tokens.toLocaleString()}} tok`;
   }}
-
-  const costEl = document.getElementById("kpiCost");
-  costEl.textContent = fmtUsd(ce.netCached, true);
-  costEl.className = ce.netCached < 0 ? "kpi-value delta-bad" : (ce.netCached > 0 ? "kpi-value delta-good" : "kpi-value");
-  const costDeltaEl = document.getElementById("kpiCostDelta");
-  costDeltaEl.className = "kpi-delta";
-  costDeltaEl.textContent = `无缓存 ${{fmtUsd(ce.uncachedTotal, true)}} / ${{ce.turns}} 轮`;
 
   document.getElementById("kpiDensity").textContent = `${{(sim.signal_density_after * 100).toFixed(1)}}%`;
   const densEl = document.getElementById("kpiDensityDelta");
@@ -1704,6 +2088,20 @@ function renderDynamic() {{
   const hEl = document.getElementById("kpiHealthDelta");
   hEl.className = hDiff > 0 ? "kpi-delta delta-good" : (sim.health_score_after < 52 ? "kpi-delta delta-bad" : "kpi-delta");
   hEl.textContent = `原 ${{sim.health_score_before}} (${{hDiff >= 0 ? "+" : ""}}${{hDiff}} 分)`;
+
+  const invEl = byId("invariantsBadge");
+  if (invEl) {{
+    const totalInv = Number(sim.total_invariants_count || 0);
+    if (totalInv > 0) {{
+      const preserved = Number(sim.preserved_invariants_count || 0);
+      const intact = sim.invariants_intact !== false && preserved >= totalInv;
+      invEl.className = `badge ${{intact ? "b-keep" : "b-critical"}}`;
+      invEl.textContent = `不变量保留 ${{preserved}}/${{totalInv}}`;
+      invEl.hidden = false;
+    }} else {{
+      invEl.hidden = true;
+    }}
+  }}
 
   renderBudget(sim, ce);
   const changes = Object.values(sim.dispositions).filter(d => d !== "keep").length;
@@ -1746,6 +2144,9 @@ def write_html_report(
     default_actions: Optional[list[str]] = None,
     default_cache_mode: CacheModeLiteral = "standard",
     projected_turns: Optional[int] = None,
+    invariants_path: Optional[Union[str, Path]] = None,
+    ttl_tier: CacheTTLTierLiteral = "auto",
+    enforce_provider_quantization: bool = False,
 ) -> Path:
     """Atomically render and write the single-file interactive HTML report as UTF-8 without BOM."""
     html_text = render_html_report(
@@ -1753,5 +2154,8 @@ def write_html_report(
         default_actions=default_actions,
         default_cache_mode=default_cache_mode,
         projected_turns=projected_turns,
+        invariants_path=invariants_path,
+        ttl_tier=ttl_tier,
+        enforce_provider_quantization=enforce_provider_quantization,
     )
     return atomic_write_text(output_path, html_text)

@@ -77,6 +77,7 @@ class ABReplayReport(BaseModel):
     attention_gain: float
     health_gain: int
     dangling_calls_repaired: int = 0
+    invariants_intact: bool = True
     cache_verdict: str = "NO_OP"
     break_even_turns: Optional[int] = None
     projected_net_cached_savings_usd: float = 0.0
@@ -121,6 +122,8 @@ def verify_anthropic_protocol(payload: dict[str, Any]) -> bool:
     2. First message (if non-empty) MUST have `role="user"`.
     3. Strict `user` / `assistant` alternation.
     4. Every `tool_use.id` matched by a `tool_result.tool_use_id` in the immediately following `user` turn.
+    5. Any `thinking` block in an assistant turn must carry a non-empty `signature` (or `redacted_thinking`
+       with non-empty `data`) and strictly precede `text` / `tool_use` blocks.
     """
     msgs = payload.get("messages") or []
     if msgs and msgs[0].get("role") != "user":
@@ -137,18 +140,36 @@ def verify_anthropic_protocol(payload: dict[str, Any]) -> bool:
         content = m.get("content")
         blocks = content if isinstance(content, list) else []
 
+        seen_non_thinking = False
         # A user may include text after the results, never before or between them.
         for block in blocks:
             if not isinstance(block, dict):
                 return False
-            if block.get("type") == "tool_use":
+            btype = block.get("type")
+            if btype == "thinking":
+                if role != "assistant" or seen_non_thinking:
+                    return False
+                sig = block.get("signature")
+                if not isinstance(sig, str) or not sig.strip():
+                    return False
+            elif btype == "redacted_thinking":
+                if role != "assistant" or seen_non_thinking:
+                    return False
+                data = block.get("data")
+                if not isinstance(data, str) or not data.strip():
+                    return False
+            elif btype == "tool_use":
+                seen_non_thinking = True
                 if role != "assistant" or not _open_call(pending, block.get("id")):
                     return False
-            elif block.get("type") == "tool_result":
+            elif btype == "tool_result":
                 if role != "user" or not _close_call(pending, block.get("tool_use_id")):
                     return False
-            elif role == "user" and pending:
-                return False
+            else:
+                if role == "assistant":
+                    seen_non_thinking = True
+                elif role == "user" and pending:
+                    return False
         if role == "user" and pending:
             return False
 
@@ -368,7 +389,12 @@ def run_ab_replay(
         and after_side.live_constraint_compliance < before_side.live_constraint_compliance
     )
 
-    if not protocols_ok or after_side.preserved_constraints < before_side.preserved_constraints or live_regressed:
+    if (
+        not protocols_ok
+        or not surg.invariants_intact
+        or after_side.preserved_constraints < before_side.preserved_constraints
+        or live_regressed
+    ):
         verdict = "REGRESSION"
     elif (
         (not before_side.tool_pairing_valid and after_side.tool_pairing_valid)
@@ -389,7 +415,8 @@ def run_ab_replay(
         f"A/B Replay [{verdict} | cache={cache_verdict}]: tokens {before_side.prompt_tokens:,} -> "
         f"{after_side.prompt_tokens:,} (-{surg.reduction_pct:.1f}%), protocols valid "
         f"(OpenAI={after_side.tool_pairing_valid}, Anthropic={after_side.anthropic_protocol_valid}, "
-        f"Responses={after_side.responses_protocol_valid}), constraints {after_side.preserved_constraints}/{after_side.total_constraints}, "
+        f"Responses={after_side.responses_protocol_valid}), invariants_intact={surg.invariants_intact}, "
+        f"constraints {after_side.preserved_constraints}/{after_side.total_constraints}, "
         f"break_even={break_even} turns, net_cached=${net_cached:+.4f}."
     )
 
@@ -405,6 +432,7 @@ def run_ab_replay(
         attention_gain=attention_gain,
         health_gain=health_gain,
         dangling_calls_repaired=surg.dangling_calls_repaired,
+        invariants_intact=surg.invariants_intact,
         cache_verdict=cache_verdict,
         break_even_turns=break_even,
         projected_net_cached_savings_usd=net_cached,

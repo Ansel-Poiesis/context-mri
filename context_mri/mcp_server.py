@@ -1,4 +1,4 @@
-"""Zero-dependency read-only JSON-RPC 2.0 stdio MCP Server for ContextMRI v2.0."""
+"""Zero-dependency zero-trust read-only JSON-RPC 2.0 stdio MCP Server for ContextMRI v4.0."""
 
 from __future__ import annotations
 
@@ -9,12 +9,22 @@ from typing import Any, Optional, TextIO
 
 from .analyzer import analyze_trace
 from .mcp_auditor import audit_mcp_tool_definitions
+from .redactor import (
+    ensure_within_root,
+    redact_report,
+    redact_surgery_result,
+    redact_text,
+    redact_value,
+    resolve_allowed_root,
+)
 from .replay import run_ab_replay
 from .surgeon import ALL_SURGERY_ACTIONS, apply_surgery
 
 SERVER_NAME = "context-mri"
-SERVER_VERSION = "3.1.0"
-PROTOCOL_VERSION = "2024-11-05"
+SERVER_VERSION = "4.0.0"
+PROTOCOL_VERSION = "2025-06-18"
+
+_KNOWN_METHODS = frozenset({"initialize", "ping", "tools/list", "tools/call"})
 
 # Deliberately ultra-compact, collision-free schemas (self-audited to 100/100 by ContextMRI)
 TOOLS: list[dict[str, Any]] = [
@@ -72,14 +82,93 @@ TOOLS: list[dict[str, Any]] = [
 
 
 class ContextMRIMCPServer:
-    """Stateless JSON-RPC 2.0 MCP handler for ContextMRI v2.0."""
+    """Zero-trust sandboxed JSON-RPC 2.0 MCP handler for ContextMRI v4.0."""
 
-    def handle_request(self, req: dict[str, Any]) -> Optional[dict[str, Any]]:
+    def __init__(
+        self,
+        *,
+        allowed_root: Path | str | None = None,
+        redact: bool = True,
+    ) -> None:
+        self.allowed_root: Path = (
+            Path(allowed_root).resolve()
+            if allowed_root is not None
+            else resolve_allowed_root("CONTEXT_MRI_ALLOWED_ROOT")
+        )
+        self.redact: bool = bool(redact)
+
+    def _resolve_sandboxed_trace(self, raw_path: Any) -> Path:
+        if not isinstance(raw_path, str) or not raw_path.strip():
+            raise ValueError("Missing required 'trace_path' argument.")
+        resolved = ensure_within_root(raw_path, allowed_root=self.allowed_root)
+        if not resolved.is_file():
+            raise FileNotFoundError("Trace file not found.")
+        return resolved
+
+    def handle_payload(self, payload: Any) -> Optional[dict[str, Any] | list[dict[str, Any]]]:
+        """Handle a parsed JSON-RPC 2.0 payload (single object, batch array, or invalid scalar)."""
+        if isinstance(payload, list):
+            if len(payload) == 0:
+                return {
+                    "jsonrpc": "2.0",
+                    "id": None,
+                    "error": {"code": -32600, "message": "Invalid Request: empty JSON-RPC batch."},
+                }
+            responses: list[dict[str, Any]] = []
+            for item in payload:
+                if not isinstance(item, dict):
+                    responses.append(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": None,
+                            "error": {"code": -32600, "message": "Invalid Request: batch element must be a JSON object."},
+                        }
+                    )
+                    continue
+                resp = self.handle_request(item)
+                if resp is not None:
+                    responses.append(resp)
+            return responses if responses else None
+
+        if not isinstance(payload, dict):
+            return {
+                "jsonrpc": "2.0",
+                "id": None,
+                "error": {"code": -32600, "message": "Invalid Request: payload must be a JSON object or array."},
+            }
+
+        return self.handle_request(payload)
+
+    def handle_request(self, req: Any) -> Optional[dict[str, Any]]:
+        if isinstance(req, list):
+            return self.handle_payload(req)  # type: ignore[return-value]
+        if not isinstance(req, dict):
+            return {
+                "jsonrpc": "2.0",
+                "id": None,
+                "error": {"code": -32600, "message": "Invalid Request: request must be a JSON object."},
+            }
+
         method = req.get("method")
+        has_id = "id" in req
         req_id = req.get("id")
-        params = req.get("params") or {}
+        raw_params = req.get("params")
+        params = raw_params if isinstance(raw_params, dict) else {}
 
-        if req_id is None and method in {"notifications/initialized", "notifications/cancelled"}:
+        if not isinstance(method, str) or not method:
+            if not has_id:
+                return None
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {"code": -32600, "message": "Invalid Request: missing or invalid 'method'."},
+            }
+
+        # JSON-RPC 2.0 §4.1: NEVER emit error/response frames for notifications (known or unknown)
+        is_notification = (not has_id) or (req_id is None and method not in _KNOWN_METHODS)
+        if method.startswith("notifications/") and (not has_id or req_id is None):
+            is_notification = True
+        if is_notification:
             return None
 
         if method == "initialize":
@@ -101,9 +190,11 @@ class ContextMRIMCPServer:
 
         if method == "tools/call":
             name = str(params.get("name", ""))
-            args = params.get("arguments") or {}
+            args = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
             try:
                 payload = self._dispatch_tool(name, args)
+                if self.redact:
+                    payload, _ = redact_value(payload)
                 return {
                     "jsonrpc": "2.0",
                     "id": req_id,
@@ -112,12 +203,38 @@ class ContextMRIMCPServer:
                         "isError": False,
                     },
                 }
-            except Exception as exc:
+            except PermissionError:
                 return {
                     "jsonrpc": "2.0",
                     "id": req_id,
                     "result": {
-                        "content": [{"type": "text", "text": f"Error: {exc}"}],
+                        "content": [
+                            {
+                                "type": "text",
+                                "text": "Error: Access denied — path is outside the allowed workspace root.",
+                            }
+                        ],
+                        "isError": True,
+                    },
+                }
+            except FileNotFoundError:
+                return {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "content": [{"type": "text", "text": "Error: Trace file not found."}],
+                        "isError": True,
+                    },
+                }
+            except Exception as exc:
+                msg = str(exc)
+                if self.redact:
+                    msg, _ = redact_text(msg)
+                return {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "content": [{"type": "text", "text": f"Error: {msg}"}],
                         "isError": True,
                     },
                 }
@@ -130,10 +247,10 @@ class ContextMRIMCPServer:
 
     def _dispatch_tool(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
         if name == "mri_scan_trace":
-            p = Path(str(args["trace_path"])).resolve()
-            if not p.is_file():
-                raise FileNotFoundError(f"Trace file not found: {p}")
+            p = self._resolve_sandboxed_trace(args.get("trace_path"))
             report = analyze_trace(p, model_override=args.get("model"))
+            if self.redact:
+                report, _ = redact_report(report)
             cap = max(1, min(int(args.get("max_findings", 12)), 50))
             return {
                 "session_id": report.session_id,
@@ -162,13 +279,15 @@ class ContextMRIMCPServer:
             }
 
         if name == "mri_simulate_surgery":
-            p = Path(str(args["trace_path"])).resolve()
-            if not p.is_file():
-                raise FileNotFoundError(f"Trace file not found: {p}")
+            p = self._resolve_sandboxed_trace(args.get("trace_path"))
             report = analyze_trace(p)
+            if self.redact:
+                report, _ = redact_report(report)
             acts = args.get("actions") or list(ALL_SURGERY_ACTIONS)
             cmode = "cache_safe" if args.get("cache_mode") == "cache_safe" else "standard"
             res = apply_surgery(report, list(acts), cache_mode=cmode)  # type: ignore[arg-type]
+            if self.redact:
+                res, _ = redact_surgery_result(res)
             ce = res.cache_economics
             return {
                 "applied_actions": res.applied_actions,
@@ -189,10 +308,10 @@ class ContextMRIMCPServer:
             }
 
         if name == "mri_replay_ab":
-            p = Path(str(args["trace_path"])).resolve()
-            if not p.is_file():
-                raise FileNotFoundError(f"Trace file not found: {p}")
+            p = self._resolve_sandboxed_trace(args.get("trace_path"))
             report = analyze_trace(p)
+            if self.redact:
+                report, _ = redact_report(report)
             cmode = "cache_safe" if args.get("cache_mode") == "cache_safe" else "standard"
             ab = run_ab_replay(report, cache_mode=cmode)  # type: ignore[arg-type]
             return ab.model_dump(mode="json")
@@ -210,10 +329,16 @@ class ContextMRIMCPServer:
         raise ValueError(f"Unknown tool: {name}")
 
 
-def serve_stdio(stdin: Optional[TextIO] = None, stdout: Optional[TextIO] = None) -> None:
+def serve_stdio(
+    stdin: Optional[TextIO] = None,
+    stdout: Optional[TextIO] = None,
+    *,
+    allowed_root: Path | str | None = None,
+    redact: bool = True,
+) -> None:
     in_stream = stdin or sys.stdin
     out_stream = stdout or sys.stdout
-    server = ContextMRIMCPServer()
+    server = ContextMRIMCPServer(allowed_root=allowed_root, redact=redact)
 
     for raw_line in in_stream:
         line = raw_line.strip()
@@ -222,13 +347,13 @@ def serve_stdio(stdin: Optional[TextIO] = None, stdout: Optional[TextIO] = None)
         try:
             req = json.loads(line)
         except json.JSONDecodeError as exc:
-            resp: Optional[dict[str, Any]] = {
+            resp: Optional[dict[str, Any] | list[dict[str, Any]]] = {
                 "jsonrpc": "2.0",
                 "id": None,
                 "error": {"code": -32700, "message": f"Parse error: {exc}"},
             }
         else:
-            resp = server.handle_request(req)
+            resp = server.handle_payload(req)
         if resp is not None:
             out_stream.write(json.dumps(resp, ensure_ascii=False) + "\n")
             out_stream.flush()

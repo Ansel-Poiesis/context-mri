@@ -5,12 +5,27 @@ on:
     branches: [main]
   pull_request:
 
+env:
+  PYTHONUTF8: "1"
+
 jobs:
   test-and-self-audit:
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
     strategy:
+      fail-fast: false
       matrix:
-        python-version: ["3.10", "3.11", "3.12"]
+        include:
+          - os: ubuntu-latest
+            python-version: "3.10"
+          - os: ubuntu-latest
+            python-version: "3.11"
+          - os: ubuntu-latest
+            python-version: "3.12"
+          - os: windows-latest
+            python-version: "3.12"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -19,19 +34,69 @@ jobs:
       - name: Install package
         run: pip install -e .
       - name: Run full unit & integration test suite
-        run: python -B -X utf8 -m unittest discover -s tests -v
+        run: python -B -X utf8 -W error::ResourceWarning -m unittest discover -s tests -v
       - name: Self-audit ContextMRI MCP server (dogfood CI gate + SARIF)
         run: |
           python -B -X utf8 -m context_mri audit-mcp \
             --max-schema-tokens 1000 \
             --max-collisions 0 \
             --min-health 95 \
-            --sarif /tmp/context_mri_mcp.sarif \
+            --sarif "$RUNNER_TEMP/context_mri_mcp.sarif" \
             -- python -B -X utf8 -m context_mri mcp
-      - name: Verify out-of-repo wheel packaging & CLI demo
-        run: |
-          pip wheel --no-deps . -w /tmp/cmri_wheel
-          pip install --force-reinstall --no-deps /tmp/cmri_wheel/context_mri-*.whl
-          cd /tmp && context-mri demo --out-dir /tmp/cmri_demo
+          test -s "$RUNNER_TEMP/context_mri_mcp.sarif"
       - name: Verify reproducible benchmarks
         run: python -B -X utf8 benchmarks/run_benchmarks.py
+      - name: Smoke-test offline Visual Diff HTML CLI
+        run: |
+          context-mri diff \
+            examples/bloated_agent_session.jsonl \
+            examples/bloated_agent_session.jsonl \
+            --html "$RUNNER_TEMP/cmri_diff.html"
+          test -s "$RUNNER_TEMP/cmri_diff.html"
+
+  minimal-wheel-smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build wheel & install in isolated minimal venv (zero optional deps)
+        run: |
+          pip wheel --no-deps . -w /tmp/cmri_wheel
+          python -m venv /tmp/minvenv
+          /tmp/minvenv/bin/pip install /tmp/cmri_wheel/context_mri-*.whl
+      - name: Verify packaged UI/data assets & zero optional dependencies
+        run: |
+          /tmp/minvenv/bin/python -B -X utf8 - <<'PY'
+          import importlib.util
+          from pathlib import Path
+          import context_mri
+
+          assert importlib.util.find_spec("tiktoken") is None, "tiktoken must not be installed in minimal wheel venv"
+          assert importlib.util.find_spec("playwright") is None, "playwright must not be installed in minimal wheel venv"
+
+          pkg = Path(context_mri.__file__).resolve().parent
+          required = [
+              pkg / "report_ui" / "tokens.css",
+              pkg / "report_ui" / "budget.css",
+              pkg / "report_ui" / "budget.js",
+              pkg / "data" / "bloated_agent_session.jsonl",
+          ]
+          for path in required:
+              assert path.is_file() and path.stat().st_size > 0, f"Missing packaged asset: {path}"
+          print("Verified minimal wheel assets:", [str(p.relative_to(pkg)) for p in required])
+          PY
+      - name: Run out-of-repo CLI smoke tests (demo, diff --html, audit-mcp)
+        run: |
+          cd /tmp
+          /tmp/minvenv/bin/context-mri demo --out-dir /tmp/cmri_demo
+          test -s /tmp/cmri_demo/context_mri_report.html
+          DEMO_TRACE=$(/tmp/minvenv/bin/python -B -X utf8 -c 'from pathlib import Path; import context_mri; print(Path(context_mri.__file__).resolve().parent / "data" / "bloated_agent_session.jsonl")')
+          /tmp/minvenv/bin/context-mri diff "$DEMO_TRACE" /tmp/cmri_demo/cleaned_messages.json --html /tmp/cmri_diff.html
+          test -s /tmp/cmri_diff.html
+          /tmp/minvenv/bin/context-mri audit-mcp \
+            --max-schema-tokens 1000 \
+            --max-collisions 0 \
+            --min-health 95 \
+            -- /tmp/minvenv/bin/python -B -X utf8 -m context_mri mcp

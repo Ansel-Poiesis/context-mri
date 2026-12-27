@@ -112,7 +112,8 @@ function drawCostChart(ce) {
   const net = t => netAt(t, ce.perTurnCached, ce.penalty);
   const lo = Math.min(0, net(1), net(end)), hi = Math.max(0, net(1), net(end));
   const x = t => left + (right - left) * t / end;
-  const y = v => hi === lo ? 64 : 16 + (hi - v) / (hi - lo) * 97;
+  const padT = 26, plotH = 92;
+  const y = v => hi === lo ? 68 : padT + (hi - v) / (hi - lo) * plotH;
   const zero = y(0), curr = x(ce.turns), val = y(ce.netCached);
   const line = `M${left} ${zero} L${x(1)} ${y(net(1))} L${right} ${y(net(end))}`;
   const ticks = Array.from({length: end + 1 > 21 ? 11 : end + 1}, (_, i) =>
@@ -122,20 +123,25 @@ function drawCostChart(ce) {
   for (const t of [ce.turns, even, ...ticks]) {
     if (t != null && tickLabels.every(v => Math.abs(x(v) - x(t)) > (end > 999 ? 90 : 50))) tickLabels.push(t);
   }
+  const pureLoss = hi <= 0 && lo < 0;
+  const pureGain = lo >= 0 && hi > 0;
+  const zeroX = pureGain ? w - 16 : (pureLoss && ce.turns === 0 ? 20 : 12);
+  const zeroAnchor = pureGain ? "end" : "start";
+  const zeroY = zero - 7;
   const tint = ce.netCached < 0 ? "#ffbd82" : "#70ebcc";
   chart.setAttribute("viewBox", `0 0 ${w} ${h}`);
   chart.setAttribute("aria-label", `横轴为继续会话轮数，纵轴为预计累计净节省。第 1 轮 ${fmtUsd(net(1),true)}，第 ${end} 轮 ${fmtUsd(net(end),true)}`);
   chart.innerHTML = `
     <defs>
       <clipPath id="gain"><rect width="100%" y="0" height="${zero}"/></clipPath>
-      <clipPath id="loss"><rect width="100%" y="${zero}" height="120"/></clipPath>
+      <clipPath id="loss"><rect width="100%" y="${zero}" height="${Math.max(0, h - zero)}"/></clipPath>
       <linearGradient id="income" x1="0" y1="0" x2="0" y2="1">
         <stop stop-color="#61e8c5" stop-opacity=".32"/><stop offset="1" stop-color="#61e8c5" stop-opacity=".03"/>
       </linearGradient>
     </defs>
-    ${ticks.map(t => `<path stroke="#ffffff16" d="M${x(t)} 8 V123"/>`).join("")}
+    ${ticks.map(t => `<path stroke="#ffffff16" d="M${x(t)} ${padT - 4} V123"/>`).join("")}
     <path stroke="#c1d4ed99" stroke-dasharray="4 4" d="M0 ${zero} H${w}"/>
-    <text fill="#ccdae7" x="12" y="${zero > 30 ? zero - 7 : zero + 20}">$0</text>
+    <text fill="#ccdae7" font-size="14" x="${zeroX}" y="${zeroY}" text-anchor="${zeroAnchor}" data-role="zero-label">$0</text>
     <path d="${line} V${zero} Z" fill="url(#income)" clip-path="url(#gain)"/>
     <path d="${line} V${zero} Z" fill="#fa9c532f" clip-path="url(#loss)"/>
     <g stroke-linejoin="round" stroke-width="3" fill="none">
@@ -143,10 +149,10 @@ function drawCostChart(ce) {
       <path d="${line}" stroke="#ffbc80" clip-path="url(#loss)"/>
     </g>
     ${even ? `<circle cx="${x(even)}" cy="${y(net(even))}" r="4" fill="#122941" stroke="#fff" stroke-width="2"/>` : ""}
-    <path d="M${curr} 7 V122" stroke="${tint}" stroke-dasharray="3 3" />
+    <path d="M${curr} ${padT - 4} V122" stroke="${tint}" stroke-dasharray="3 3" />
     <circle cx="${curr}" cy="${val}" r="8" fill="${tint}" fill-opacity=".28"/>
     <circle cx="${curr}" cy="${val}" r="4" stroke="#fff" stroke-width="2" fill="${tint}"/>
-    ${tickLabels.map(t => `<text x="${x(t)}" y="146" fill="${t === ce.turns ? tint : '#c2d2e6'}" text-anchor="${t===0?'start':t===end?'end':'middle'}">${t}${t===end?' 轮':''}</text>`).join("")}`;
+    ${tickLabels.map(t => `<text x="${x(t)}" y="146" font-size="14" fill="${t === ce.turns ? tint : '#c2d2e6'}" text-anchor="${t===0?'start':t===end?'end':'middle'}">${t}${t===end?' 轮':''}</text>`).join("")}`;
 }
 
 function renderBudget(sim, ce) {
@@ -158,6 +164,7 @@ function renderBudget(sim, ce) {
   document.querySelectorAll("[data-turns]").forEach(btn =>
     btn.setAttribute("aria-pressed", Number(btn.dataset.turns) === ce.turns));
   const noop = ce.verdict === "NO_OP", cost = ce.netCached < 0;
+  const allOff = state.bits.every(b => b === "0");
   const delta = ce.netCached ? (cost ? "预计多花 " : "预计净省 ") + fmtUsd(Math.abs(ce.netCached)) : "预计费用不变";
   byId("netCost").textContent = delta;
   byId("netCost").dataset.direction = cost ? "loss" : ce.netCached ? "gain" : "";
@@ -165,7 +172,7 @@ function renderBudget(sim, ce) {
   byId("payback").textContent = noop ? "未改动" : ce.breakEven === null ? "无法回本"
     : ce.breakEven ? `第 ${ce.breakEven} 轮回本` : "无需重建费用";
   byId("forecastReason").textContent = !ce.turns ? "没有后续请求，本轮估算不计重建费用。"
-    : noop ? "当前保留原始会话。选择下方的裁剪方案查看变化。"
+    : noop ? (allOff ? "已关闭全部裁剪方案，勾选下方方案预览效果。" : "当前会话未检出可裁剪冗余，无需改动。")
     : ce.perTurnCached < 0 ? (sim.applied_actions.includes("pin_constraints_to_edges")
       ? "新增约束提醒会增加每轮输入费用，请确认这些提醒是否必要。"
       : "闭合未配对调用会增加少量每轮输入费用，但可避免重放报错。")

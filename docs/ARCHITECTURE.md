@@ -1,8 +1,8 @@
-# ContextMRI v3.1 架构设计文档
+# ContextMRI v4.0 架构设计文档
 
 ## 一、总体分层架构
 
-ContextMRI v3.1 由**高性能离线诊断与 CI 门禁引擎**、**生产级运行时护盾与代理网关**、**本地零依赖交互驾驶舱**三层构成，全部纯 Python 零外部 CDN 与零代理侵入，全部落盘统一经 `io_utils.atomic_write_text`（`tmp + fsync + os.replace`）保证崩溃安全：
+ContextMRI v4.0 由**第四代离线诊断与多厂 KV 缓存物理引擎**、**极速四协议运行时护盾与零信任 MCP 代理网关**、**零信任本地交互驾驶舱**三层构成，全部纯 Python 零外部 CDN 与零代理侵入，全部落盘统一经 `io_utils.atomic_write_text`（`tmp + fsync + os.replace`）保证崩溃安全：
 
 ```mermaid
 flowchart LR
@@ -35,7 +35,7 @@ flowchart LR
 
 ### 3. CI 回归对比与 SARIF 2.1.0 标准导出（`diff.py` & `sarif.py`）
 - **`diff.py`**：支持轨迹对轨迹（`diff_traces`）与 MCP 单服/舰队对舰队（`diff_mcp_audits`），检测健康分滑坡、Token 税蠕增、新增高危病理、新增跨服碰撞与新增无上限列表工具；回归时返回 `verdict="REGRESSION"` 与 `exit_code=2`，并生成 GitHub PR Markdown 摘要。
-- **`sarif.py`**：输出符合 `sarif-2.1.0.json` 规范的静态分析报告，覆盖 `CTX001`–`CTX008`（轨迹病理）与 `MCP001`–`MCP005`（MCP Schema 膨胀/无上限列表/深嵌套/语义碰撞/高 Eager 税），自动归一化相对 POSIX 路径以适配 GitHub Code Scanning。
+- **`sarif.py`**：输出符合 `sarif-2.1.0.json` 规范的静态分析报告，覆盖 `CTX001`–`CTX012`（含低信噪比、缓存前缀漂移、思考膨胀、ToxiLLM 混沌放大 + OWASP ASI/MCP、多 Agent 扇出放大）与 `MCP001`–`MCP006`（含 Rug-Pull Schema 篡改），默认启用 8 通道密钥/路径脱敏并自动归一化相对 POSIX 路径以适配 GitHub Code Scanning。
 
 ### 4. 生产级同步/异步/LangGraph 运行时护盾与高可靠 MCP 代理（`guard.py`、`mcp_proxy.py`、`watcher.py`）
 - **`ContextGuard` (`guard.py`)**：提供同步包装器（`wrap_openai_client` / `wrap_anthropic_client`）、非阻塞异步包装器（`wrap_async_openai_client` / `wrap_async_anthropic_client`，经 `asyncio.to_thread` 避免阻塞事件循环）与 `make_langgraph_context_guard_node()`（同时兼容字典消息与 LangChain 消息对象）。

@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "context-mri"
-version = "3.1.0"
-description = "Offline LLM Agent Context MRI, KV Prompt Cache Economics, Async Runtime Guard, Deferred MCP Proxy, Regression Diff, SARIF 2.1.0 & Local Cockpit."
+version = "4.0.0"
+description = "Offline LLM Agent Context MRI v4.0: KV Prompt Cache Economics, DriftRadar Invariants, Async Runtime Guard (OpenAI/Anthropic/Responses/Gemini), Hardened Deferred MCP Proxy, Visual Regression Diff, SARIF 2.1.0 & Local Cockpit."
 readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.10"

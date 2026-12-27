@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import re
 import subprocess
 import sys
@@ -11,10 +12,12 @@ import urllib.request
 from collections import Counter
 from pathlib import Path
 from typing import Any, Optional, Sequence
+from urllib.parse import urlparse
 
 from pydantic import BaseModel, Field
 
 from .io_utils import atomic_write_text
+from .redactor import redact_text, redact_url, redact_value
 from .tokenizer import estimate_cost_usd, estimate_tokens, get_model_spec
 
 try:
@@ -505,6 +508,21 @@ def audit_mcp_tool_definitions(
     )
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuse all HTTP 3xx redirects to block SSRF redirect chains (e.g. 302 -> 169.254.169.254)."""
+
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> Any:
+        raise ValueError("HTTP redirects are disabled for SSRF protection")
+
+
 def audit_live_stdio_mcp_server(
     command: Sequence[str],
     *,
@@ -512,10 +530,22 @@ def audit_live_stdio_mcp_server(
     model_name: str = "claude-sonnet-4-5",
     timeout_seconds: float = 10.0,
 ) -> MCPAuditReport:
-    """Spawn a real stdio MCP server, call initialize + tools/list, and audit its schema."""
+    """Spawn a real stdio MCP server, send initialize + notifications/initialized + tools/list, and audit its schema."""
     reqs = "\n".join(
         [
-            json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}),
+            json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {
+                        "protocolVersion": "2025-06-18",
+                        "capabilities": {},
+                        "clientInfo": {"name": "context-mri", "version": "4.0.0"},
+                    },
+                }
+            ),
+            json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}}),
             json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}),
         ]
     ) + "\n"
@@ -531,17 +561,37 @@ def audit_live_stdio_mcp_server(
         capture_output=True,
         text=True,
         encoding="utf-8",
+        errors="replace",
         timeout=timeout_seconds,
         check=False,
     )
-    lines = [json.loads(line) for line in proc.stdout.splitlines() if line.strip().startswith("{")]
-    if len(lines) < 2:
+
+    init_frame: Optional[dict[str, Any]] = None
+    tools_frame: Optional[dict[str, Any]] = None
+    for raw_line in proc.stdout.splitlines():
+        stripped = raw_line.strip()
+        if not stripped.startswith("{"):
+            continue
+        try:
+            frame = json.loads(stripped)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(frame, dict):
+            continue
+        fid = frame.get("id")
+        if fid == 1 and init_frame is None:
+            init_frame = frame
+        elif fid == 2 and tools_frame is None:
+            tools_frame = frame
+
+    if tools_frame is None:
+        clean_stderr, _ = redact_text(proc.stderr.strip())
         raise RuntimeError(
-            f"MCP server did not return initialize + tools/list responses. stderr={proc.stderr.strip()}"
+            f"MCP server did not return tools/list response (id=2). stderr={clean_stderr}"
         )
 
-    init_info = (lines[0].get("result") or {}).get("serverInfo") or {}
-    tools = (lines[1].get("result") or {}).get("tools") or []
+    init_info = ((init_frame or {}).get("result") or {}).get("serverInfo") or {}
+    tools = (tools_frame.get("result") or {}).get("tools") or []
     return audit_mcp_tool_definitions(
         tools,
         server_name=str(init_info.get("name") or Path(command[-1]).name),
@@ -557,8 +607,16 @@ def audit_live_http_mcp_server(
     headers: Optional[dict[str, str]] = None,
     model_name: str = "claude-sonnet-4-5",
     timeout_seconds: float = 10.0,
+    max_bytes: int = 5 * 1024 * 1024,
 ) -> MCPAuditReport:
-    """Audit a Streamable HTTP / JSON-RPC HTTP MCP server (supports JSON & SSE responses)."""
+    """Audit a Streamable HTTP / JSON-RPC HTTP MCP server (supports JSON & SSE responses; SSRF-hardened)."""
+    parsed = urlparse(url)
+    if parsed.scheme.lower() not in {"http", "https"} or not parsed.hostname:
+        raise ValueError("Only http:// and https:// MCP URLs are supported")
+
+    byte_cap = max(1024, int(max_bytes))
+    opener = urllib.request.build_opener(_NoRedirectHandler())
+
     base_headers = {
         "Content-Type": "application/json",
         "Accept": "application/json, text/event-stream",
@@ -576,16 +634,54 @@ def audit_live_http_mcp_server(
             headers=req_headers,
             method="POST",
         )
-        with urllib.request.urlopen(req, timeout=timeout_seconds) as resp:
-            raw = resp.read().decode("utf-8", errors="replace")
+        with opener.open(req, timeout=timeout_seconds) as resp:
+            raw_bytes = resp.read(byte_cap + 1)
+            if len(raw_bytes) > byte_cap:
+                raise ValueError(f"HTTP MCP response exceeded maximum allowed size ({byte_cap} bytes)")
+            raw = raw_bytes.decode("utf-8", errors="replace")
             sid = resp.headers.get("Mcp-Session-Id") or session_id
-            # Handle SSE `data: {...}` framing or plain JSON
+            # Handle SSE `data: {...}` framing or plain JSON (match JSON-RPC `id` to skip unsolicited notifications)
             if "data:" in raw and not raw.lstrip().startswith("{"):
+                expected_id = payload.get("id")
+                fallback_obj: Optional[dict[str, Any]] = None
+                buf_lines: list[str] = []
+
+                def _match_sse_json(chunk: str) -> Optional[dict[str, Any]]:
+                    nonlocal fallback_obj
+                    s = chunk.strip()
+                    if not s.startswith("{"):
+                        return None
+                    try:
+                        obj = json.loads(s)
+                    except json.JSONDecodeError:
+                        return None
+                    if not isinstance(obj, dict):
+                        return None
+                    if expected_id is not None and obj.get("id") == expected_id:
+                        return obj
+                    if fallback_obj is None and ("result" in obj or "error" in obj):
+                        fallback_obj = obj
+                    return None
+
                 for line in raw.splitlines():
                     if line.startswith("data:"):
                         candidate = line[5:].strip()
-                        if candidate.startswith("{"):
-                            return json.loads(candidate), sid
+                        matched = _match_sse_json(candidate)
+                        if matched is not None:
+                            return matched, sid
+                        buf_lines.append(candidate)
+                    elif not line.strip() and buf_lines:
+                        matched = _match_sse_json("\n".join(buf_lines))
+                        buf_lines.clear()
+                        if matched is not None:
+                            return matched, sid
+                if buf_lines:
+                    matched = _match_sse_json("\n".join(buf_lines))
+                    if matched is not None:
+                        return matched, sid
+                if fallback_obj is not None:
+                    return fallback_obj, sid
+                raise ValueError(f"HTTP MCP SSE stream did not contain a JSON-RPC response for id={expected_id!r}")
             return json.loads(raw), sid
 
     init_resp, sid = _rpc(
@@ -594,9 +690,9 @@ def audit_live_http_mcp_server(
             "id": 1,
             "method": "initialize",
             "params": {
-                "protocolVersion": "2024-11-05",
+                "protocolVersion": "2025-06-18",
                 "capabilities": {},
-                "clientInfo": {"name": "context-mri", "version": "2.0.0"},
+                "clientInfo": {"name": "context-mri", "version": "4.0.0"},
             },
         }
     )
@@ -605,7 +701,7 @@ def audit_live_http_mcp_server(
     tools = (list_resp.get("result") or {}).get("tools") or []
     return audit_mcp_tool_definitions(
         tools,
-        server_name=str(init_info.get("name") or url),
+        server_name=str(init_info.get("name") or redact_url(url)),
         server_version=str(init_info.get("version") or "unknown"),
         source_kind="live_http",
         model_name=model_name,
@@ -621,10 +717,16 @@ def audit_cached_schema_dir(
     """Audit a directory containing per-tool JSON schema files (e.g. Antigravity ~/.gemini/antigravity/mcp/<srv>)."""
     if not schema_dir.is_dir():
         return None
+    dir_real = Path(os.path.realpath(str(schema_dir)))
     tools: list[dict[str, Any]] = []
     for jf in sorted(schema_dir.glob("*.json")):
         try:
-            obj = json.loads(jf.read_text(encoding="utf-8-sig"))
+            jf_real = Path(os.path.realpath(str(jf)))
+            jf_real.relative_to(dir_real)
+        except (OSError, ValueError):
+            continue
+        try:
+            obj = json.loads(jf_real.read_text(encoding="utf-8-sig"))
         except Exception:
             continue
         if isinstance(obj, dict) and "name" in obj:
@@ -646,15 +748,52 @@ def audit_cached_schema_dir(
     )
 
 
+def _sanitize_config_entry(
+    *,
+    client: str,
+    server_name: str,
+    url: str,
+    cmd: str,
+    config_path: Path,
+    has_cached_schemas: bool,
+    redact: bool,
+) -> DiscoveredMCPConfig:
+    """Build a DiscoveredMCPConfig with URL credentials always scrubbed and host paths redacted when enabled."""
+    transport = "http" if url else "stdio"
+    clean_url = redact_url(url) if url else ""
+    if redact:
+        clean_sname, _ = redact_text(server_name)
+        clean_cfg_path, _ = redact_text(str(config_path))
+        if clean_url:
+            clean_preview = clean_url[:120]
+        else:
+            clean_preview, _ = redact_text(cmd)
+            clean_preview = clean_preview[:80]
+    else:
+        clean_sname = server_name
+        clean_cfg_path = str(config_path)
+        clean_preview = (clean_url or cmd)[:120 if clean_url else 80]
+
+    return DiscoveredMCPConfig(
+        client=client,
+        server_name=clean_sname,
+        transport=transport,
+        config_path=clean_cfg_path,
+        has_cached_schemas=has_cached_schemas,
+        command_preview=clean_preview,
+    )
+
+
 def discover_local_mcp_fleet(
     *,
     extra_schema_roots: Optional[Sequence[Path]] = None,
     project_dir: Optional[Path] = None,
     model_name: str = "claude-sonnet-4-5",
+    redact: bool = True,
 ) -> MCPFleetAuditReport:
     """Safely discover & audit all local cached MCP schemas + inventory configured MCP servers.
 
-    Never reads or prints env variables, tokens, or secrets; never spawns arbitrary binaries by default.
+    Never reads or prints env variables, tokens, or secrets; scrubs URL credentials & local user paths by default.
     """
     home = Path.home()
     servers: list[MCPAuditReport] = []
@@ -670,36 +809,49 @@ def discover_local_mcp_fleet(
     for root in schema_roots:
         if not root.is_dir():
             continue
+        root_real = Path(os.path.realpath(str(root)))
         for sub in sorted(root.iterdir()):
             if not sub.is_dir() or sub.name in seen_server_names:
                 continue
+            try:
+                sub_real = Path(os.path.realpath(str(sub)))
+                sub_real.relative_to(root_real)
+            except (OSError, ValueError):
+                continue
             tools_raw: list[dict[str, Any]] = []
-            for jf in sorted(sub.glob("*.json")):
+            for jf in sorted(sub_real.glob("*.json")):
                 try:
-                    obj = json.loads(jf.read_text(encoding="utf-8-sig"))
+                    jf_real = Path(os.path.realpath(str(jf)))
+                    jf_real.relative_to(sub_real)
+                except (OSError, ValueError):
+                    continue
+                try:
+                    obj = json.loads(jf_real.read_text(encoding="utf-8-sig"))
                 except Exception:
                     continue
                 if isinstance(obj, dict) and "name" in obj:
-                    tools_raw.append(
-                        {
-                            "name": obj["name"],
-                            "description": obj.get("description", ""),
-                            "inputSchema": obj.get("inputSchema") or obj.get("parameters") or {},
-                        }
-                    )
+                    tool_entry = {
+                        "name": obj["name"],
+                        "description": obj.get("description", ""),
+                        "inputSchema": obj.get("inputSchema") or obj.get("parameters") or {},
+                    }
+                    if redact:
+                        tool_entry, _ = redact_value(tool_entry)
+                    tools_raw.append(tool_entry)
             if not tools_raw:
                 continue
+            srv_display = redact_text(sub.name)[0] if redact else sub.name
             seen_server_names.add(sub.name)
             rep = audit_mcp_tool_definitions(
                 tools_raw,
-                server_name=sub.name,
+                server_name=srv_display,
                 server_version="cached",
                 source_kind="cached_dir",
                 model_name=model_name,
             )
             servers.append(rep)
             for t in tools_raw:
-                all_tagged_tools.append((sub.name, t))
+                all_tagged_tools.append((srv_display, t))
 
     # 2. Inventory JSON MCP configs (Claude / Cursor / project .mcp.json) — metadata ONLY, zero secrets
     json_configs: list[tuple[str, Path]] = [
@@ -726,16 +878,15 @@ def discover_local_mcp_fleet(
                 continue
             cmd = str(sdef.get("command") or "")
             url = str(sdef.get("url") or "")
-            transport = "http" if url else "stdio"
-            preview = url if url else cmd
             unprobed.append(
-                DiscoveredMCPConfig(
+                _sanitize_config_entry(
                     client=client,
                     server_name=str(sname),
-                    transport=transport,
-                    config_path=str(cfg_path),
+                    url=url,
+                    cmd=cmd,
+                    config_path=cfg_path,
                     has_cached_schemas=str(sname) in seen_server_names,
-                    command_preview=preview[:80],
+                    redact=redact,
                 )
             )
 
@@ -752,13 +903,14 @@ def discover_local_mcp_fleet(
                     url = str(sdef.get("url") or "")
                     cmd = str(sdef.get("command") or "")
                     unprobed.append(
-                        DiscoveredMCPConfig(
+                        _sanitize_config_entry(
                             client="codex",
                             server_name=str(sname),
-                            transport="http" if url else "stdio",
-                            config_path=str(codex_toml),
+                            url=url,
+                            cmd=cmd,
+                            config_path=codex_toml,
                             has_cached_schemas=str(sname) in seen_server_names,
-                            command_preview=(url or cmd)[:80],
+                            redact=redact,
                         )
                     )
         except Exception:

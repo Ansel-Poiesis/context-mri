@@ -374,15 +374,17 @@ for raw in sys.stdin:
         from context_mri.surgeon import apply_surgery, blocks_to_anthropic_payload
 
         # 1. Secret inside tool_calls args, tool_result, and retry_spiral findings must all be scrubbed!
+        fake_anth = "sk-ant-" + "api03-SECRETKEY1234567890abcd"
+        fake_aws = "AKIA" + "IOSFODNN7EXAMPLE"
         raw_secret_trace = json.dumps(
             {
                 "session_id": "sess_C:\\Users\\alice\\prod",
                 "messages": [
                     {"role": "user", "content": "Run migration"},
                     {"role": "assistant", "content": None, "tool_calls": [{"id": "e1", "type": "function", "function": {"name": "bash", "arguments": '{"cmd":"psql postgres://admin:SuperSecret99@db.prod/app"}'}}]},
-                    {"role": "tool", "tool_call_id": "e1", "name": "bash", "content": "ERROR: sk-ant-api03-SECRETKEY1234567890abcd failed with AKIAIOSFODNN7EXAMPLE"},
+                    {"role": "tool", "tool_call_id": "e1", "name": "bash", "content": f"ERROR: {fake_anth} failed with {fake_aws}"},
                     {"role": "assistant", "content": None, "tool_calls": [{"id": "e2", "type": "function", "function": {"name": "bash", "arguments": '{"cmd":"psql postgres://admin:SuperSecret99@db.prod/app"}'}}]},
-                    {"role": "tool", "tool_call_id": "e2", "name": "bash", "content": "ERROR: sk-ant-api03-SECRETKEY1234567890abcd failed with AKIAIOSFODNN7EXAMPLE"},
+                    {"role": "tool", "tool_call_id": "e2", "name": "bash", "content": f"ERROR: {fake_anth} failed with {fake_aws}"},
                 ],
             }
         )
@@ -390,14 +392,14 @@ for raw in sys.stdin:
         red_rep, hits = redact_report(rep)
         self.assertGreaterEqual(hits, 6)
         rep_blob = json.dumps(red_rep.model_dump(mode="json"))
-        for secret in ("SuperSecret99", "SECRETKEY1234567890", "AKIAIOSFODNN7EXAMPLE", "alice"):
+        for secret in ("SuperSecret99", "SECRETKEY1234567890", fake_aws, "alice"):
             self.assertNotIn(secret, rep_blob)
 
         surg = apply_surgery(rep, [])
         red_msgs, m_hits = redact_messages(surg.cleaned_messages)
         self.assertGreaterEqual(m_hits, 4)
         msg_blob = json.dumps(red_msgs)
-        for secret in ("SuperSecret99", "SECRETKEY1234567890", "AKIAIOSFODNN7EXAMPLE"):
+        for secret in ("SuperSecret99", "SECRETKEY1234567890", fake_aws):
             self.assertNotIn(secret, msg_blob)
 
         # 2. Assistant-first trace must still produce strict Anthropic messages[0].role == "user"

@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
-from ..models import BlockTypeLiteral, ContextBlock, RoleLiteral, ToolIntentLiteral
+from ..models import BlockTypeLiteral, CallUsageSample, ContextBlock, RoleLiteral, ToolIntentLiteral
 from ..tokenizer import estimate_tokens
 
 # Target keys normalized across Claude Code, OpenAI, Codex, and custom DB/file tools
@@ -138,6 +139,84 @@ _CONSTRAINT_PATTERNS: tuple[re.Pattern[str], ...] = (
 
 _NON_RULE_NOISE_RE = re.compile(r"^\s*(?:Traceback|File\s+\"|def\s+|class\s+|import\s+|from\s+\w+\s+import|https?://)", re.IGNORECASE)
 _SENTENCE_SPLIT_RE = re.compile(r"[\n\r]+|(?<=[。！？；;])\s*|(?<=[.!?])\s+")
+
+# CiteFlow v3.1 canonical evidence coordinates, e.g. `DOC_2026#p12`, `FIN-RPT#p3:P4`, `Policy#p10:T2:R4C3`
+_CITEFLOW_COORD_RE = re.compile(
+    r"(?<![A-Za-z0-9_-])[A-Za-z][A-Za-z0-9_-]{1,40}#p\d+(?::T\d+:R\d+C\d+|:P\d+)?(?![A-Za-z0-9_])"
+)
+
+
+def safe_int(val: Any, default: int = 0) -> int:
+    """Convert telemetry counters safely to int without crashing on float strings or junk values."""
+    if val is None or isinstance(val, bool):
+        return default
+    if isinstance(val, int):
+        return val
+    if isinstance(val, float):
+        if math.isnan(val) or math.isinf(val):
+            return default
+        return int(val)
+    if isinstance(val, str):
+        s = val.strip()
+        if not s:
+            return default
+        try:
+            return int(s)
+        except ValueError:
+            try:
+                f = float(s)
+                return default if (math.isnan(f) or math.isinf(f)) else int(f)
+            except ValueError:
+                return default
+    return default
+
+
+def append_call_usage_sample(
+    telemetry: dict[str, Any],
+    *,
+    call_index: int,
+    turn_index: int = 0,
+    timestamp: Optional[str] = None,
+    input_tokens: int = 0,
+    cached_input_tokens: int = 0,
+    cache_write_5m_tokens: int = 0,
+    cache_write_1h_tokens: int = 0,
+    output_tokens: int = 0,
+    reasoning_output_tokens: int = 0,
+) -> None:
+    """Append a normalized CallUsageSample entry onto `telemetry['call_series']`."""
+    hit_rate: Optional[float] = None
+    if input_tokens > 0:
+        hit_rate = round(min(1.0, max(0.0, cached_input_tokens / input_tokens)), 4)
+    sample = CallUsageSample(
+        call_index=call_index,
+        turn_index=turn_index,
+        timestamp=timestamp,
+        input_tokens=max(0, input_tokens),
+        cached_input_tokens=max(0, cached_input_tokens),
+        cache_write_5m_tokens=max(0, cache_write_5m_tokens),
+        cache_write_1h_tokens=max(0, cache_write_1h_tokens),
+        output_tokens=max(0, output_tokens),
+        reasoning_output_tokens=max(0, reasoning_output_tokens),
+        hit_rate=hit_rate,
+    )
+    series = telemetry.setdefault("call_series", [])
+    if isinstance(series, list):
+        series.append(sample.model_dump())
+
+
+def extract_citeflow_coords(text: str) -> list[str]:
+    """Extract unique CiteFlow v3.1 canonical coordinates in first-seen order."""
+    if not text or "#p" not in text:
+        return []
+    found: list[str] = []
+    seen: set[str] = set()
+    for match in _CITEFLOW_COORD_RE.finditer(text):
+        coord = match.group(0)
+        if coord not in seen:
+            seen.add(coord)
+            found.append(coord)
+    return found
 
 
 @dataclass
@@ -460,6 +539,10 @@ def finalize_blocks(
         if tok_count == 0 and blk.content.strip():
             tok_count = 1
         meta_clean = {k: v for k, v in blk.metadata.items() if k != "_raw_payload_for_tokens"}
+        if "#p" in blk.content and "citeflow_coords" not in meta_clean:
+            coords = extract_citeflow_coords(blk.content)
+            if coords:
+                meta_clean["citeflow_coords"] = coords
 
         finalized.append(
             blk.model_copy(

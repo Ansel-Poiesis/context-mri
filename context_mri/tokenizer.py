@@ -30,7 +30,7 @@ _TOKEN_SEGMENT_RE = re.compile(
     r"|([^\s])"
 )
 
-_BASE64_DATA_URI_RE = re.compile(r"data:image/[a-zA-Z0-9.+-]+;base64,[A-Za-z0-9+/=\s]{64,}")
+_BASE64_DATA_URI_RE = re.compile(r"data:image/[a-zA-Z0-9.+-]+;base64,[A-Za-z0-9+/=]{64,}")
 
 # Opaque provider cryptographic/reasoning metadata keys excluded from plaintext token counts
 _OPAQUE_KEYS = frozenset({"encrypted_content", "signature", "thoughtSignature"})
@@ -38,7 +38,7 @@ _OPAQUE_KEYS = frozenset({"encrypted_content", "signature", "thoughtSignature"})
 
 @dataclass(frozen=True)
 class ModelSpec:
-    """Pricing ($ per 1M tokens) and context window specification including KV cache tiers."""
+    """Pricing ($ per 1M tokens) and context window specification including 2026 KV cache physics."""
 
     name: str
     input_per_m: float
@@ -47,35 +47,104 @@ class ModelSpec:
     context_limit: int
     cache_write_per_m: float = 0.0
     provider: str = "openai"
+    cache_write_1h_per_m: float = 0.0
+    min_cacheable_tokens: int = 0
+    prefix_stride_tokens: int = 1
+    max_cache_breakpoints: int = 0
+    cache_storage_per_m_hr: float = 0.0
 
     def effective_cache_write_per_m(self) -> float:
         return self.cache_write_per_m if self.cache_write_per_m > 0 else self.input_per_m
 
+    def effective_cache_write_1h_per_m(self) -> float:
+        return self.cache_write_1h_per_m if self.cache_write_1h_per_m > 0 else self.effective_cache_write_per_m()
+
 
 MODEL_SPECS: dict[str, ModelSpec] = {
-    # Anthropic Claude family (5m ephemeral cache write = 1.25x input, cache read = 0.10x input)
-    "claude-sonnet-4-6": ModelSpec("claude-sonnet-4-6", 3.00, 15.00, 0.30, 200_000, 3.75, "anthropic"),
-    "claude-sonnet-4-5": ModelSpec("claude-sonnet-4-5", 3.00, 15.00, 0.30, 200_000, 3.75, "anthropic"),
-    "claude-sonnet-4": ModelSpec("claude-sonnet-4", 3.00, 15.00, 0.30, 200_000, 3.75, "anthropic"),
-    "claude-3-7-sonnet": ModelSpec("claude-3-7-sonnet", 3.00, 15.00, 0.30, 200_000, 3.75, "anthropic"),
-    "claude-opus-4-6": ModelSpec("claude-opus-4-6", 15.00, 75.00, 1.50, 200_000, 18.75, "anthropic"),
-    "claude-opus-4-5": ModelSpec("claude-opus-4-5", 15.00, 75.00, 1.50, 200_000, 18.75, "anthropic"),
-    "claude-opus-4": ModelSpec("claude-opus-4", 15.00, 75.00, 1.50, 200_000, 18.75, "anthropic"),
-    "claude-haiku-4-5": ModelSpec("claude-haiku-4-5", 0.80, 4.00, 0.08, 200_000, 1.00, "anthropic"),
-    # OpenAI GPT / Codex / o-series family (no cache write surcharge; 75%-90% cache read discount)
-    "gpt-5.3-codex": ModelSpec("gpt-5.3-codex", 2.00, 12.00, 0.20, 258_400, 2.00, "openai"),
-    "gpt-5-codex": ModelSpec("gpt-5-codex", 2.00, 12.00, 0.20, 256_000, 2.00, "openai"),
-    "gpt-5": ModelSpec("gpt-5", 2.50, 10.00, 0.25, 256_000, 2.50, "openai"),
-    "gpt-4.1": ModelSpec("gpt-4.1", 2.00, 8.00, 0.50, 1_000_000, 2.00, "openai"),
-    "gpt-4.1-mini": ModelSpec("gpt-4.1-mini", 0.40, 1.60, 0.10, 1_000_000, 0.40, "openai"),
-    "gpt-4o": ModelSpec("gpt-4o", 2.50, 10.00, 1.25, 128_000, 2.50, "openai"),
-    "gpt-4o-mini": ModelSpec("gpt-4o-mini", 0.15, 0.60, 0.075, 128_000, 0.15, "openai"),
-    "o3": ModelSpec("o3", 2.00, 8.00, 0.50, 200_000, 2.00, "openai"),
-    # DeepSeek / Gemini
-    "deepseek-chat": ModelSpec("deepseek-chat", 0.27, 1.10, 0.07, 128_000, 0.27, "deepseek"),
-    "deepseek-reasoner": ModelSpec("deepseek-reasoner", 0.55, 2.19, 0.14, 128_000, 0.55, "deepseek"),
-    "gemini-2.5-pro": ModelSpec("gemini-2.5-pro", 1.25, 10.00, 0.31, 1_000_000, 1.25, "gemini"),
-    "gemini-2.5-flash": ModelSpec("gemini-2.5-flash", 0.30, 2.50, 0.075, 1_000_000, 0.30, "gemini"),
+    # Anthropic Claude family (5m write = 1.25x input, 1h write = 2.0x input, read = 0.10x input, max 4 breakpoints)
+    "claude-sonnet-4-6": ModelSpec(
+        "claude-sonnet-4-6", 3.00, 15.00, 0.30, 200_000, 3.75, "anthropic",
+        cache_write_1h_per_m=6.00, min_cacheable_tokens=1024, prefix_stride_tokens=1, max_cache_breakpoints=4,
+    ),
+    "claude-sonnet-4-5": ModelSpec(
+        "claude-sonnet-4-5", 3.00, 15.00, 0.30, 200_000, 3.75, "anthropic",
+        cache_write_1h_per_m=6.00, min_cacheable_tokens=1024, prefix_stride_tokens=1, max_cache_breakpoints=4,
+    ),
+    "claude-sonnet-4": ModelSpec(
+        "claude-sonnet-4", 3.00, 15.00, 0.30, 200_000, 3.75, "anthropic",
+        cache_write_1h_per_m=6.00, min_cacheable_tokens=1024, prefix_stride_tokens=1, max_cache_breakpoints=4,
+    ),
+    "claude-3-7-sonnet": ModelSpec(
+        "claude-3-7-sonnet", 3.00, 15.00, 0.30, 200_000, 3.75, "anthropic",
+        cache_write_1h_per_m=6.00, min_cacheable_tokens=1024, prefix_stride_tokens=1, max_cache_breakpoints=4,
+    ),
+    "claude-opus-4-6": ModelSpec(
+        "claude-opus-4-6", 15.00, 75.00, 1.50, 200_000, 18.75, "anthropic",
+        cache_write_1h_per_m=30.00, min_cacheable_tokens=1024, prefix_stride_tokens=1, max_cache_breakpoints=4,
+    ),
+    "claude-opus-4-5": ModelSpec(
+        "claude-opus-4-5", 15.00, 75.00, 1.50, 200_000, 18.75, "anthropic",
+        cache_write_1h_per_m=30.00, min_cacheable_tokens=1024, prefix_stride_tokens=1, max_cache_breakpoints=4,
+    ),
+    "claude-opus-4": ModelSpec(
+        "claude-opus-4", 15.00, 75.00, 1.50, 200_000, 18.75, "anthropic",
+        cache_write_1h_per_m=30.00, min_cacheable_tokens=1024, prefix_stride_tokens=1, max_cache_breakpoints=4,
+    ),
+    "claude-haiku-4-5": ModelSpec(
+        "claude-haiku-4-5", 0.80, 4.00, 0.08, 200_000, 1.00, "anthropic",
+        cache_write_1h_per_m=1.60, min_cacheable_tokens=2048, prefix_stride_tokens=1, max_cache_breakpoints=4,
+    ),
+    # OpenAI GPT / Codex / o-series family (min 1024 tokens, 128-token prefix stride, 0x write surcharge)
+    "gpt-5.3-codex": ModelSpec(
+        "gpt-5.3-codex", 2.00, 12.00, 0.20, 258_400, 2.00, "openai",
+        min_cacheable_tokens=1024, prefix_stride_tokens=128,
+    ),
+    "gpt-5-codex": ModelSpec(
+        "gpt-5-codex", 2.00, 12.00, 0.20, 256_000, 2.00, "openai",
+        min_cacheable_tokens=1024, prefix_stride_tokens=128,
+    ),
+    "gpt-5": ModelSpec(
+        "gpt-5", 2.50, 10.00, 0.25, 256_000, 2.50, "openai",
+        min_cacheable_tokens=1024, prefix_stride_tokens=128,
+    ),
+    "gpt-4.1": ModelSpec(
+        "gpt-4.1", 2.00, 8.00, 0.50, 1_000_000, 2.00, "openai",
+        min_cacheable_tokens=1024, prefix_stride_tokens=128,
+    ),
+    "gpt-4.1-mini": ModelSpec(
+        "gpt-4.1-mini", 0.40, 1.60, 0.10, 1_000_000, 0.40, "openai",
+        min_cacheable_tokens=1024, prefix_stride_tokens=128,
+    ),
+    "gpt-4o": ModelSpec(
+        "gpt-4o", 2.50, 10.00, 1.25, 128_000, 2.50, "openai",
+        min_cacheable_tokens=1024, prefix_stride_tokens=128,
+    ),
+    "gpt-4o-mini": ModelSpec(
+        "gpt-4o-mini", 0.15, 0.60, 0.075, 128_000, 0.15, "openai",
+        min_cacheable_tokens=1024, prefix_stride_tokens=128,
+    ),
+    "o3": ModelSpec(
+        "o3", 2.00, 8.00, 0.50, 200_000, 2.00, "openai",
+        min_cacheable_tokens=1024, prefix_stride_tokens=128,
+    ),
+    # DeepSeek (2026 90% Disk KV Cache hit discount: 0.10x input, 0 minimum token threshold)
+    "deepseek-chat": ModelSpec(
+        "deepseek-chat", 0.27, 1.10, 0.027, 128_000, 0.27, "deepseek",
+        min_cacheable_tokens=0, prefix_stride_tokens=1,
+    ),
+    "deepseek-reasoner": ModelSpec(
+        "deepseek-reasoner", 0.55, 2.19, 0.055, 128_000, 0.55, "deepseek",
+        min_cacheable_tokens=0, prefix_stride_tokens=1,
+    ),
+    # Google Gemini (min 1024 tokens, explicit context cache storage fee per 1M tokens/hour)
+    "gemini-2.5-pro": ModelSpec(
+        "gemini-2.5-pro", 1.25, 10.00, 0.31, 1_000_000, 1.25, "gemini",
+        min_cacheable_tokens=1024, prefix_stride_tokens=1, cache_storage_per_m_hr=4.50,
+    ),
+    "gemini-2.5-flash": ModelSpec(
+        "gemini-2.5-flash", 0.30, 2.50, 0.075, 1_000_000, 0.30, "gemini",
+        min_cacheable_tokens=1024, prefix_stride_tokens=1, cache_storage_per_m_hr=1.00,
+    ),
 }
 
 _TIER_FALLBACKS: tuple[tuple[str, ModelSpec], ...] = (
@@ -103,6 +172,7 @@ _DEFAULT_MODEL = "claude-sonnet-4-5"
 _TIKTOKEN_MODULE: Any = None
 _TIKTOKEN_CHECKED: bool = False
 _ENCODING_CACHE: dict[str, Any] = {}
+_FAILED_ENCODINGS: set[tuple[int, str]] = set()
 
 
 def _try_load_tiktoken() -> Any:
@@ -171,7 +241,10 @@ def _sanitize_structured(val: Any) -> tuple[Any, int]:
         img_count = 0
         block_type = val.get("type")
         for k, v in val.items():
-            if k in _OPAQUE_KEYS and block_type in {"thinking", "reasoning", "compaction", "redacted_thinking"}:
+            if k in _OPAQUE_KEYS and (
+                block_type in {"thinking", "reasoning", "compaction", "redacted_thinking"}
+                or k == "thoughtSignature"
+            ):
                 continue
             if block_type == "redacted_thinking" and k == "data":
                 continue
@@ -182,29 +255,38 @@ def _sanitize_structured(val: Any) -> tuple[Any, int]:
     return str(val), 0
 
 
-def _hybrid_estimate_str(text: str) -> int:
+def _strip_inline_base64_uris(text: str) -> tuple[str, int]:
+    """Replace inline `data:image/...;base64,...` URIs (>=64 b64 chars) with a space and return count."""
+    if "data:image/" not in text:
+        return text, 0
+    inline_images = 0
+
+    def _replace_b64(_match: re.Match[str]) -> str:
+        nonlocal inline_images
+        inline_images += 1
+        return " "
+
+    cleaned = _BASE64_DATA_URI_RE.sub(_replace_b64, text)
+    return cleaned, inline_images
+
+
+def _hybrid_estimate_str(text: str, *, _already_stripped: bool = False) -> int:
     """Zero-dependency hybrid CJK / English / Code / Number token estimator.
 
-    Uses exact regex segmentation for strings <= 4,096 chars and a C-speed UTF-8 byte-diff
-    estimator for oversized blobs (> 4,096 chars), cutting large-trace latency by >10x.
+    Uses exact regex segmentation for strings <= 6,144 chars and a C-speed UTF-8 byte-diff
+    estimator for oversized blobs (> 6,144 chars), cutting large-trace latency by >10x.
     """
     if not text:
         return 0
 
-    inline_images = 0
-    if "data:image/" in text:
-        def _replace_b64(_match: re.Match[str]) -> str:
-            nonlocal inline_images
-            inline_images += 1
-            return " "
-
-        cleaned = _BASE64_DATA_URI_RE.sub(_replace_b64, text)
+    if _already_stripped:
+        cleaned, inline_images = text, 0
     else:
-        cleaned = text
+        cleaned, inline_images = _strip_inline_base64_uris(text)
 
     char_len = len(cleaned)
     if char_len > 6144:
-        utf8_len = len(cleaned.encode("utf-8"))
+        utf8_len = len(cleaned.encode("utf-8", errors="surrogatepass"))
         # Each CJK / 3-byte UTF-8 character contributes +2 extra bytes over its char count
         multibyte_chars = max(0, (utf8_len - char_len) // 2)
         ascii_chars = max(0, char_len - multibyte_chars)
@@ -264,6 +346,9 @@ def estimate_tokens(
         cleaned, image_count = _sanitize_structured(payload)
         text = json.dumps(cleaned, ensure_ascii=False, separators=(",", ":"))
 
+    stripped_text, inline_images = _strip_inline_base64_uris(text)
+    total_images = image_count + inline_images
+
     if prefer_tiktoken:
         tiktoken = _try_load_tiktoken()
         if tiktoken is not None:
@@ -272,13 +357,30 @@ def estimate_tokens(
                 if model and ("gpt-4o" in model.lower() or "gpt-5" in model.lower() or "gpt-4.1" in model.lower())
                 else "cl100k_base"
             )
+            fail_key = (id(getattr(tiktoken, "get_encoding", tiktoken)), enc_name)
             enc = _ENCODING_CACHE.get(enc_name)
-            if enc is None:
-                enc = tiktoken.get_encoding(enc_name)
-                _ENCODING_CACHE[enc_name] = enc
-            return len(enc.encode(text, disallowed_special=())) + image_count * IMAGE_TOKEN_ESTIMATE
+            if enc is None and fail_key not in _FAILED_ENCODINGS:
+                try:
+                    enc = tiktoken.get_encoding(enc_name)
+                    _ENCODING_CACHE[enc_name] = enc
+                except Exception:
+                    _FAILED_ENCODINGS.add(fail_key)
+                    enc = None
+            if enc is not None:
+                try:
+                    if not stripped_text.strip():
+                        return total_images * IMAGE_TOKEN_ESTIMATE
+                    return len(enc.encode(stripped_text, disallowed_special=())) + total_images * IMAGE_TOKEN_ESTIMATE
+                except UnicodeEncodeError:
+                    try:
+                        safe_text = stripped_text.encode("utf-8", errors="replace").decode("utf-8")
+                        return len(enc.encode(safe_text, disallowed_special=())) + total_images * IMAGE_TOKEN_ESTIMATE
+                    except Exception:
+                        pass
+                except Exception:
+                    pass
 
-    return _hybrid_estimate_str(text) + image_count * IMAGE_TOKEN_ESTIMATE
+    return _hybrid_estimate_str(stripped_text, _already_stripped=True) + total_images * IMAGE_TOKEN_ESTIMATE
 
 
 def estimate_cost_usd(
@@ -287,7 +389,7 @@ def estimate_cost_usd(
     *,
     token_kind: str = "input",
 ) -> float:
-    """Calculate estimated USD cost for a token volume across input/cache_read/cache_write/output."""
+    """Calculate estimated USD cost for a token volume across input/cache_read/cache_write/cache_write_1h/output."""
     if tokens <= 0:
         return 0.0
     spec = get_model_spec(model)
@@ -297,6 +399,8 @@ def estimate_cost_usd(
         rate = spec.cache_read_per_m
     elif token_kind == "cache_write":
         rate = spec.effective_cache_write_per_m()
+    elif token_kind == "cache_write_1h":
+        rate = spec.effective_cache_write_1h_per_m()
     else:
         rate = spec.input_per_m
     return round((tokens * rate) / 1_000_000.0, 6)
